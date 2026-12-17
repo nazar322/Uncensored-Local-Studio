@@ -1,10 +1,7 @@
 import React, { memo, useState, useRef, useEffect, useCallback } from "react";
 import { Sun, Moon, Palette, Check, PanelLeft, Power, Loader2 } from "lucide-react";
 import { THEMES } from "../themes";
-import { getBackendStatus, getLlmStatus, stopServer, stopLlm } from "../services/api";
-
-// "models/Gemma-4-E4B-Q5_K_M.gguf" -> "Gemma-4-E4B-Q5_K_M"
-const cleanModelName = (name) => String(name || "").split(/[\\/]/).pop().replace(/\.(safetensors|gguf|ckpt|bin)$/i, "");
+import { getBackendStatus, getLlmStatus, modelDisplayName, stopServer, stopLlm } from "../services/api";
 
 const RUNTIME_LABELS = { image: "Image", text: "Chat" };
 
@@ -26,8 +23,8 @@ function TopStatusBar({
       getLlmStatus().catch(() => null),
     ]);
     setLoaded({
-      image: image?.ready ? cleanModelName(image.settings?.model) || "Image model" : null,
-      text: text?.ready ? cleanModelName(text.settings?.model) || "Chat model" : null,
+      image: image?.ready ? modelDisplayName(image.settings?.model) || "Image model" : null,
+      text: text?.ready ? modelDisplayName(text.settings?.model) || "Chat model" : null,
     });
   }, []);
 

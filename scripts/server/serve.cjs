@@ -12,6 +12,10 @@ const path     = require("path");
 const { spawn, spawnSync, execSync, exec, execFile } = require("child_process");
 const { comprehensiveWebSearch } = require("../search/core");
 const { detectModelKindCached } = require("./model-kind.cjs");
+const {
+  ggufParts, selectGgufFile, ggufSize, hasGgufHeader, inspectGguf, requireGguf, listGgufModels, ggufLoadOptions,
+} = require("./gguf.cjs");
+const { ggufDownloadPlan, applyGgufMetadata, downloadGgufParts } = require("./gguf-download.cjs");
 
 // HTTP keep-alive agent for llama-server (eliminates TCP handshake per request)
 const llmHttpAgent = new http.Agent({
@@ -1099,16 +1103,8 @@ function detectNpu() {
 // ── GPU Layer Auto-Tuning ─────────────────────────────────────────────────────
 // Calculate optimal GPU layer count from free VRAM to prevent OOM
 function chooseAutoLayers(modelFilename, freeVramBytes, cacheTypeK = "q8_0", cacheTypeV = "q8_0") {
-  let modelSizeGb = 4;
+  const modelSizeGb = getGgufModelSizeGb(modelFilename);
   let layerCount = 32;
-  
-  try {
-    const modelPath = path.join(LLM_MODELS, modelFilename);
-    if (fs.existsSync(modelPath)) {
-      const stats = fs.statSync(modelPath);
-      modelSizeGb = stats.size / (1024 * 1024 * 1024);
-    }
-  } catch (_) {}
   
   // Estimate layer count from model size (rough heuristic based on common architectures)
   if (modelSizeGb < 2) layerCount = 24;      // Small models (1-2B)
@@ -1137,10 +1133,7 @@ function chooseAutoLayers(modelFilename, freeVramBytes, cacheTypeK = "q8_0", cac
 
 function getGgufModelSizeGb(modelFilename) {
   try {
-    const modelPath = path.join(LLM_MODELS, modelFilename);
-    if (fs.existsSync(modelPath)) {
-      return fs.statSync(modelPath).size / (1024 * 1024 * 1024);
-    }
+    return inspectGguf(LLM_MODELS, modelFilename).sizeBytes / (1024 ** 3) || 4;
   } catch (_) {}
   return 4;
 }
@@ -2049,28 +2042,23 @@ function detectedKindFor(fullPath, link = {}) {
 }
 
 function getLlmModels() {
-  try {
-    return readdirVisible(LLM_MODELS)
-      .filter((filename) => filename.toLowerCase().endsWith(".gguf"))
-      .map((filename) => {
-        const fullPath = path.join(LLM_MODELS, filename);
-        const link = describeLinkedModel(fullPath);
-        const sizeBytes = link.missing ? 0 : fs.statSync(fullPath).size;
-        const lower = filename.toLowerCase();
-        return {
-          filename,
-          name: filename,
-          sizeBytes,
-          size: link.missing ? "" : formatBytes(sizeBytes),
-          format: "GGUF",
-          isProjector: lower.includes("mmproj"),
-          detectedKind: detectedKindFor(fullPath, link),
-          ...link,
-        };
-      });
-  } catch (_) {
-    return [];
-  }
+  if (!fs.existsSync(LLM_MODELS)) return [];
+  return listGgufModels(LLM_MODELS, readdirVisible(LLM_MODELS)).map(model => {
+    const { filename, modelPath, parts, missingParts, sizeBytes, detectedKind } = model;
+    return {
+      filename,
+      name: parts.length > 1 ? filename.replace(/-00001-of-\d{5}\.gguf$/i, ".gguf") : filename,
+      sizeBytes,
+      size: formatBytes(sizeBytes),
+      format: "GGUF",
+      isProjector: /mmproj/i.test(filename),
+      detectedKind,
+      ...describeLinkedModel(modelPath),
+      partCount: parts.length,
+      missingParts,
+      missing: missingParts.length > 0,
+    };
+  });
 }
 
 function findExistingFile(candidates) {
@@ -3685,21 +3673,6 @@ function getModelParameterBillions(value) {
   return Math.min(...matches.map((match) => Number(match[1])).filter(Number.isFinite));
 }
 
-function selectGgufFile(siblings = [], tier = "low") {
-  const files = siblings
-    .map((item) => typeof item === "string" ? item : item?.rfilename)
-    .filter((name) => name && /\.gguf$/i.test(name))
-    .filter((name) => !/(?:^|\/)(?:mmproj|mtp)(?:[-_/]|$)|-\d{5}-of-\d{5}\.gguf$/i.test(name));
-  const preferences = tier === "high"
-    ? [/q6_k\.gguf$/i, /q5_k_m\.gguf$/i, /q4_k_m\.gguf$/i, /q8_0\.gguf$/i]
-    : [/q4_k_m\.gguf$/i, /q4_k_s\.gguf$/i, /q4_0\.gguf$/i, /q3_k_m\.gguf$/i, /iq4_xs\.gguf$/i];
-  for (const pattern of preferences) {
-    const match = files.find((name) => pattern.test(name));
-    if (match) return match;
-  }
-  return files[0] || "";
-}
-
 function selectMmprojFile(siblings = [], modelFilename = "") {
   const files = siblings
     .map((item) => typeof item === "string" ? item : item?.rfilename)
@@ -3821,8 +3794,7 @@ function getTextModelFit(sizeBytes, specs = getHardwareSpecs()) {
 async function addHuggingFaceFileSize(model) {
   try {
     const detail = await requestHttpsJson(`https://huggingface.co/api/models/${model.id}?blobs=true`);
-    const file = (detail.siblings || []).find((item) => item?.rfilename === model.repositoryFilename);
-    const sizeBytes = Number(file?.size || file?.lfs?.size || 0);
+    const sizeBytes = ggufSize(detail.siblings || [], model.repositoryFilename);
     const fit = getTextModelFit(sizeBytes);
     return {
       ...model,
@@ -3913,6 +3885,7 @@ async function searchHuggingFaceModels(query, filters) {
       name: String(model.id || "").split("/").pop().replace(/[-_]+/g, " "),
       filename: `${model.id.replace(/\//g, "--")}--${path.basename(filename)}`,
       repositoryFilename: filename,
+      partCount: ggufParts(filename).length,
       format: "GGUF",
       approxSize: traits.parameters ? `~${traits.parameters}B parameters` : "Size shown before download",
       resolution: "N/A",
@@ -4170,14 +4143,7 @@ function killBackend() {
 }
 
 function chooseAutoContext(modelFilename, isGpu) {
-  let modelSizeGb = 4;
-  try {
-    const modelPath = path.join(LLM_MODELS, modelFilename);
-    if (fs.existsSync(modelPath)) {
-      const stats = fs.statSync(modelPath);
-      modelSizeGb = stats.size / (1024 * 1024 * 1024);
-    }
-  } catch (_) {}
+  const modelSizeGb = getGgufModelSizeGb(modelFilename);
 
   const lowerFilename = String(modelFilename || "").toLowerCase();
   const isVisionModel = isVisionModelFilename(lowerFilename);
@@ -4298,57 +4264,19 @@ const LLAMA_CPP_UNSUPPORTED_ARCHITECTURES = {
   mllama: "Llama 3.2 Vision (mllama) is not supported by llama.cpp, so no backend update can load it. Use a llama.cpp-supported vision model instead (for example Qwen2.5-VL, Gemma 3, or Llava) together with its mmproj file.",
 };
 
-function readGgufArchitecture(modelPath) {
-  let fd = null;
+function textModelForLoad(name) {
   try {
-    fd = fs.openSync(modelPath, "r");
-    const buf = Buffer.alloc(64 * 1024);
-    const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
-    if (bytes < 24 || buf.toString("latin1", 0, 4) !== "GGUF") return "";
-    let kvCount = Number(buf.readBigUInt64LE(16));
-    let offset = 24;
-    const readString = () => {
-      const len = Number(buf.readBigUInt64LE(offset));
-      offset += 8;
-      if (len > 4096 || offset + len > bytes) throw new Error("metadata exceeds header window");
-      const value = buf.toString("utf8", offset, offset + len);
-      offset += len;
-      return value;
-    };
-    // GGUF value type sizes for fixed-width scalar types; 8 = string.
-    const scalarSize = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
-    while (kvCount-- > 0) {
-      const key = readString();
-      const type = buf.readUInt32LE(offset);
-      offset += 4;
-      if (type === 8) {
-        const value = readString();
-        if (key === "general.architecture") return value;
-      } else if (scalarSize[type]) {
-        offset += scalarSize[type];
-      } else {
-        return ""; // arrays and unknown types: give up, let llama.cpp report it
-      }
-    }
-  } catch (_) {
-    // Unreadable header: let llama.cpp produce its own error.
-  } finally {
-    if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} }
+    return requireGguf(LLM_MODELS, path.basename(String(name || "")));
+  } catch (err) {
+    err.statusCode = 400;
+    err.code = "INVALID_TEXT_MODEL";
+    throw err;
   }
-  return "";
 }
 
 async function startLlm(settings = {}) {
-  const filename = path.basename(String(settings.model || ""));
-  const modelPath = path.join(LLM_MODELS, filename);
-  if (!filename || !pathInside(modelPath, LLM_MODELS) || !fs.existsSync(modelPath)) {
-    throw new Error("Select a downloaded GGUF text model first.");
-  }
-  if (!filename.toLowerCase().endsWith(".gguf")) {
-    throw new Error("Text generation requires a .gguf model.");
-  }
-
-  const architecture = readGgufArchitecture(modelPath).toLowerCase();
+  const model = textModelForLoad(settings.model);
+  const { filename, architecture } = model;
   if (LLAMA_CPP_UNSUPPORTED_ARCHITECTURES[architecture]) {
     throw new Error(`${filename}: ${LLAMA_CPP_UNSUPPORTED_ARCHITECTURES[architecture]}`);
   }
@@ -4371,7 +4299,7 @@ async function startLlm(settings = {}) {
   for (const backend of sortedCandidates) {
     for (const profile of buildLlmLoadProfiles(settings, backend)) {
       try {
-        await startLlmWithBackend({ ...settings, __loadProfile: profile }, backend);
+        await startLlmWithBackend({ ...settings, __loadProfile: profile }, backend, model);
         llmSettings.backendFallbacks = failures;
         updateLlmModelSettings(filename, {
           // Only pin the backend when the first choice worked; a CPU fallback after a
@@ -4430,15 +4358,8 @@ function llamaServerSupportsFlag(binaryPath, flag) {
   return llamaServerHelpCache.get(binaryPath).includes(flag);
 }
 
-async function startLlmWithBackend(settings = {}, backend) {
-  const filename = path.basename(String(settings.model || ""));
-  const modelPath = path.join(LLM_MODELS, filename);
-  if (!filename || !pathInside(modelPath, LLM_MODELS) || !fs.existsSync(modelPath)) {
-    throw new Error("Select a downloaded GGUF text model first.");
-  }
-  if (!filename.toLowerCase().endsWith(".gguf")) {
-    throw new Error("Text generation requires a .gguf model.");
-  }
+async function startLlmWithBackend(settings = {}, backend, model = textModelForLoad(settings.model)) {
+  const { filename, modelPath, architecture, parts } = model;
 
   if (!backend) {
     throw new Error("llama.cpp is not installed. Run the platform setup script to install the text backend.");
@@ -4474,6 +4395,8 @@ async function startLlmWithBackend(settings = {}, backend) {
   llmSettings = {
     ...llmSettings,
     model: filename,
+    partCount: parts.length,
+    architecture,
     threads: Math.max(1, Math.min(64, Number(settings.threads) || llmSettings.threads)),
     contextSize: contextSize,
     gpuLayers: effectiveGpuLayers,
@@ -4488,7 +4411,7 @@ async function startLlmWithBackend(settings = {}, backend) {
     cacheTypeK: effectiveCacheTypeK,
     cacheTypeV: effectiveCacheTypeV,
     mlock: settings.mlock || llmSettings.mlock || false,
-    mmap: settings.mmap !== false && llmSettings.mmap !== false,
+    mmap: settings.mmap !== false,
     cachePrompt: settings.cachePrompt !== false && llmSettings.cachePrompt !== false,
     defragThold: Number(settings.defragThold) || llmSettings.defragThold || 0.1,
     batchSize: Math.max(128, Math.min(2048, effectiveBatchSize)),
@@ -4590,20 +4513,13 @@ async function startLlmWithBackend(settings = {}, backend) {
                     backend.mode.includes("HIP") || backend.mode.includes("ROCm") ||
                     backend.mode.includes("Vulkan") || backend.mode.includes("Metal") ||
                     backend.mode.includes("SYCL");
-  const lockMemory = !isGpuMode && llmSettings.mlock;
-  if (llamaServerSupportsFlag(backend.path, "--load-mode")) {
-    // llama.cpp b11000+ replaced --mmap/--mlock with --load-mode and rejects the old flags.
-    const loadMode = llmSettings.mmap ? (lockMemory ? "mmap+mlock" : "mmap") : (lockMemory ? "mlock" : "none");
-    args.push("--load-mode", loadMode);
-  } else {
-    if (lockMemory) {
-      args.push("--mlock");                    // ✅ Prevent OS swapping on CPU
-    }
-    // All modes: memory-mapped loading for faster startup
-    if (llmSettings.mmap) {
-      args.push("--mmap");                     // ✅ Faster model loading
-    }
-  }
+  const loading = ggufLoadOptions(architecture, {
+    mmap: llmSettings.mmap,
+    mlock: !isGpuMode && llmSettings.mlock,
+    gpuLayers: llmSettings.gpuLayers,
+  }, flag => llamaServerSupportsFlag(backend.path, flag));
+  args.push(...loading.args);
+  llmSettings.engramOnDemand = loading.engramOnDemand;
   
   if (llmSettings.enableThinking === false) {
     args.push("--reasoning", "off");           // ✅ Disable reasoning/thinking completely
@@ -5384,6 +5300,31 @@ function getModelDownloadUrlIssue(url) {
   return "";
 }
 
+async function startSplitDownload(files) {
+  const controller = new AbortController();
+  const state = {
+    active: true, kind: "text", filename: files[0].filename, part: 1, partCount: files.length,
+    progress: 0, speed: "Checking files", eta: -1, totalBytes: 0, downloadedBytes: 0, error: null,
+  };
+  downloadState = state;
+  activeDownload = { controller };
+  try {
+    const parsed = parseHuggingFaceResolveUrl(files[0].url);
+    if (parsed) {
+      const repo = parsed.repoId.split("/").map(encodeURIComponent).join("/");
+      const revision = encodeURIComponent(parsed.revision);
+      const detail = await requestHttpsJson(`https://huggingface.co/api/models/${repo}/revision/${revision}?blobs=true`);
+      files = applyGgufMetadata(files, parsed.repositoryFilename, detail);
+    }
+    await downloadGgufParts(LLM_MODELS, files, state, controller.signal, ensureStorageCapacity);
+  } catch (err) {
+    state.error = controller.signal.aborted ? "Download cancelled" : err.message;
+  } finally {
+    state.active = false;
+    if (activeDownload?.controller === controller) activeDownload = null;
+  }
+}
+
 function startModelDownload(url, overrideFilename = null, targetDir = MODELS, kind = "image", redirectCount = 0) {
   if (downloadState.active && !overrideFilename) {
     console.log("  [download] Already downloading a model");
@@ -5594,7 +5535,9 @@ function cancelModelDownload() {
   }
   const filename = downloadState.filename;
   if (activeDownload) {
-    if (activeDownload.process) {
+    if (activeDownload.controller) {
+      activeDownload.controller.abort();
+    } else if (activeDownload.process) {
       try { activeDownload.process.kill("SIGTERM"); } catch (_) {}
       setTimeout(() => { try { activeDownload?.process?.kill("SIGKILL"); } catch (_) {} }, 1000);
     } else {
@@ -6115,6 +6058,9 @@ function streamModelUpload(req, filename, targetDir = MODELS, mode = "image") {
     out.on("finish", () => {
       try {
         finished = true;
+        if (mode === "text" && ggufParts(safeFilename).length > 1 && !hasGgufHeader(tempPath)) {
+          throw new Error(`Invalid GGUF part: ${safeFilename}`);
+        }
         replaceFileWithRetry(tempPath, destPath);
         console.log(`  [api] Imported model file: ${safeFilename}`);
         if (mode === "text" || mode === "speech") {
@@ -6321,6 +6267,9 @@ const server = http.createServer(async (req, res) => {
       await runExclusiveLlmOperation(() => startLlm(body));
       return json(res, 200, { ok: true, ready: llmReady, port: PORT_LLM, settings: llmSettings });
     } catch (err) {
+      if (err.code === "INVALID_TEXT_MODEL") {
+        return json(res, 400, { ok: false, error: err.message, code: err.code });
+      }
       llmError = err.message || String(err);
       if (err.code !== "MODEL_ALREADY_ACTIVE") {
         await runExclusiveLlmOperation(() => killLlm());
@@ -6929,11 +6878,7 @@ async function benchmarkLlmBackend(model, backend, baseSettings = {}) {
 }
 
 async function benchmarkLlmModel(settings = {}) {
-  const filename = path.basename(String(settings.model || llmSettings.model || ""));
-  const modelPath = path.join(LLM_MODELS, filename);
-  if (!filename || !pathInside(modelPath, LLM_MODELS) || !fs.existsSync(modelPath)) {
-    throw new Error("Select a downloaded GGUF text model before benchmarking.");
-  }
+  const { filename } = textModelForLoad(settings.model || llmSettings.model);
 
   const previous = {
     ready: llmReady,
@@ -7279,20 +7224,29 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     if (!url) return json(res, 400, { ok: false, error: "URL is required" });
     if (downloadState.active) return json(res, 409, { ok: false, error: "Another model download is already active." });
     try {
+      const issue = getModelDownloadUrlIssue(url);
+      if (issue) return json(res, 400, { ok: false, error: issue });
       const directUrl = url.includes("huggingface.co") ? url.replace("/blob/", "/resolve/") : url;
       const overrideFilename = body.filename ? path.basename(String(body.filename)) : null;
-      const filename = overrideFilename || path.basename(new URL(directUrl).pathname);
+      const filename = overrideFilename || decodeURIComponent(path.basename(new URL(directUrl).pathname));
       if (!filename.toLowerCase().endsWith(".gguf")) {
         return json(res, 400, { ok: false, error: "Text model URL must point to a .gguf file." });
       }
+      const files = ggufDownloadPlan(directUrl, filename);
       const projector = body.projectorUrl && body.projectorFilename
         ? { url: String(body.projectorUrl), filename: path.basename(String(body.projectorFilename)) }
-        : await resolveHuggingFaceProjector(directUrl, filename);
-      startModelDownload(directUrl, filename, LLM_MODELS, "text");
+        : files.length > 1 ? null : await resolveHuggingFaceProjector(directUrl, filename);
+      if (downloadState.active) return json(res, 409, { ok: false, error: "Another model download is already active." });
+      if (files.length > 1) {
+        void startSplitDownload(files);
+      } else {
+        startModelDownload(directUrl, filename, LLM_MODELS, "text");
+      }
       return json(res, 200, {
         ok: true,
         message: "Text model download started",
-        filename,
+        filename: files[0].filename,
+        partCount: files.length,
         projectorUrl: projector?.url || "",
         projectorFilename: projector?.filename || "",
       });
@@ -7502,13 +7456,27 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     if (!body) return;
     const filename = path.basename(String(body.filename || ""));
     const modelPath = path.join(LLM_MODELS, filename);
-    if (!filename || !pathInside(modelPath, LLM_MODELS)) {
+    if (!/\.gguf$/i.test(filename) || !pathInside(modelPath, LLM_MODELS)) {
       return json(res, 400, { ok: false, error: "Invalid filename" });
     }
-    if (llmSettings.model === filename && llmProc) await killLlm();
     try {
-      fs.unlinkSync(modelPath);
-      return json(res, 200, { ok: true });
+      const parts = ggufParts(filename);
+      if (parts.length > 1 && body.allParts !== true) {
+        return json(res, 409, { ok: false, error: "Confirm removal of the entire split model." });
+      }
+      if (downloadState.active && downloadState.kind === "text" && downloadState.filename === parts[0]) {
+        return json(res, 409, { ok: false, error: "Stop the download before removing the model." });
+      }
+      if (llmSettings.model === parts[0] && llmProc) await killLlm();
+      let removed = 0;
+      for (const part of parts) {
+        const file = path.join(LLM_MODELS, part);
+        if (!fs.lstatSync(file, { throwIfNoEntry: false })) continue;
+        fs.unlinkSync(file); // Remove only the directory entry, never a linked source.
+        removed++;
+      }
+      if (!removed) return json(res, 404, { ok: false, error: "Text model not found" });
+      return json(res, 200, { ok: true, removed });
     } catch (err) {
       return json(res, err.code === "ENOENT" ? 404 : 500, {
         ok: false,
@@ -7619,8 +7587,15 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
       return json(res, 404, { ok: false, error: `Nothing was found at ${source}.` });
     }
     const filename = path.basename(source);
+    const dir = path.dirname(source);
+    let first;
+    try {
+      first = ggufParts(filename)[0];
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err.message });
+    }
     // File it by what it actually is, not by the tab it was added from
-    const detected = stats.isFile() ? detectModelKindCached(source) : { kind: "unknown" };
+    const detected = stats.isFile() ? detectModelKindCached(path.join(dir, first)) : { kind: "unknown" };
     const kind = targets[detected.kind] && targets[detected.kind].valid(filename) ? detected.kind : type;
     const chosen = targets[kind];
     if (!stats.isFile() || !chosen.valid(filename)) {
@@ -7629,23 +7604,31 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     if (pathInside(source, chosen.dir)) {
       return json(res, 400, { ok: false, error: "That file is already in the app's models folder." });
     }
-    const dest = path.join(chosen.dir, filename);
-    if (fs.existsSync(dest) || describeLinkedModel(dest).linkedFrom) {
-      return json(res, 409, { ok: false, error: `A model named ${filename} is already in the app.` });
-    }
+    const linked = [];
     try {
+      const parts = kind === "text" ? requireGguf(dir, filename).parts : [filename];
+      const conflict = parts.find(part => fs.lstatSync(path.join(chosen.dir, part), { throwIfNoEntry: false }));
+      if (conflict) return json(res, 409, { ok: false, error: `${conflict} is already in the app.` });
       fs.mkdirSync(chosen.dir, { recursive: true });
-      try {
-        fs.symlinkSync(source, dest, "file");
-      } catch (err) {
-        // Windows only allows symlinks in Developer Mode; a hard link also uses no extra space on the same drive
-        if (err.code !== "EPERM" && err.code !== "EACCES") throw err;
-        fs.linkSync(source, dest);
+      for (const part of parts) {
+        const src = path.join(dir, part);
+        const dest = path.join(chosen.dir, part);
+        try {
+          fs.symlinkSync(src, dest, "file");
+        } catch (err) {
+          // Windows without Developer Mode can still use a hard link on the same drive.
+          if (err.code !== "EPERM" && err.code !== "EACCES") throw err;
+          fs.linkSync(src, dest);
+        }
+        linked.push(dest);
       }
       cachedBackendOptions = null;
       console.log(`  [api] Linked ${kind} model in place: ${source}`);
-      return json(res, 200, { ok: true, filename, linkedFrom: source, kind, detail: detected.detail || "" });
+      return json(res, 200, { ok: true, filename: parts[0], partCount: parts.length, linkedFrom: path.join(dir, parts[0]), kind, detail: detected.detail || "" });
     } catch (err) {
+      for (const dest of linked) {
+        try { fs.unlinkSync(dest); } catch (_) {}
+      }
       const crossDrive = err.code === "EXDEV";
       return json(res, 500, {
         ok: false,

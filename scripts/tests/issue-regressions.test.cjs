@@ -250,6 +250,19 @@ test("image generator exposes the wired negative prompt", () => {
   assert.match(generator, /setNegativePrompt\(e\.target\.value\)/);
 });
 
+test("model labels hide the shard suffix while preserving the model ID and missing parts", async () => {
+  const { modelDisplayName, normalizeModel } = await import(pathToFileURL(path.join(root, "app/frontend/src/services/api.js")).href);
+  const filename = "Qwen4-AD-IQ2_XS-00001-of-00002.gguf";
+  const model = normalizeModel({ filename, partCount: 2, missing: true, missingParts: [2] });
+  assert.equal(modelDisplayName("models/" + filename), "Qwen4-AD-IQ2_XS");
+  assert.equal(modelDisplayName("model-Q4_K_M.gguf"), "model-Q4_K_M");
+  assert.equal(modelDisplayName("C:\\models\\example.safetensors"), "example");
+  assert.equal(model.filename, filename);
+  assert.equal(model.partCount, 2);
+  assert.deepEqual(model.missingParts, [2]);
+  assert.equal(model.missing, true);
+});
+
 test("text chat accepts document attachments without requiring a vision model", () => {
   const chat = read("app/frontend/src/components/TextChat.jsx");
   assert.match(chat, /disabled=\{!status\.ready \|\| isBusy\}/);
@@ -264,7 +277,8 @@ test("issue 90: llama.cpp backend updates on release bumps and mllama fails with
 
   assert.match(ps1, /\.llama-release/);
   assert.match(sh, /\.llama-release/);
-  assert.match(server, /readGgufArchitecture/);
+  assert.match(server, /textModelForLoad/);
+  assert.match(read("scripts/server/model-kind.cjs"), /readGgufArchitecture/);
   assert.match(server, /mllama/);
   assert.match(server, /describeLlmProbeFailure/);
   assert.match(server, /failures\.length === 0 \? \{ preferredBackend/);

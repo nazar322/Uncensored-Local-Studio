@@ -6,6 +6,7 @@ import {
   getDownloadProgress,
   getLlmStatus,
   listLlmModels,
+  modelDisplayName,
   streamChatWithLlm,
   startLlm,
   stopLlm,
@@ -436,7 +437,7 @@ function TextChat({
 
   const refresh = useCallback(async () => {
     const [nextModels, nextStatus] = await Promise.all([listLlmModels(), getLlmStatus()]);
-    const selectableModels = nextModels.filter((model) => !model.isProjector);
+    const selectableModels = nextModels.filter((model) => !model.isProjector && !model.missing);
     setModels(selectableModels);
     setStatus(nextStatus);
     const active = nextStatus.settings?.model;
@@ -540,7 +541,7 @@ function TextChat({
     if (imageModel) {
       const confirmed = await showConfirm({
         title: "Unload the image model?",
-        message: `${imageModel} is loaded for images. Only one large model can run at a time, so it will be unloaded to load ${filename.replace(/\.gguf$/i, "")}. You can load it again from Images later.`,
+        message: `${imageModel} is loaded for images. Only one large model can run at a time, so it will be unloaded to load ${modelDisplayName(filename)}. You can load it again from Images later.`,
         confirmLabel: "Unload and load",
       });
       if (!confirmed) return;
@@ -926,7 +927,7 @@ function TextChat({
   const hasMessages = messages.length > 0;
   // Shows what is actually loaded, not just what was last chosen
   const modelLabel = status.ready && status.settings?.model
-    ? status.settings.model.replace(/\.gguf$/i, "")
+    ? modelDisplayName(status.settings.model)
     : "Select model";
   const contextMax = status.settings?.contextSize || 4096;
   const contextUsed = tokenUsage.total_tokens || 0;
@@ -1070,7 +1071,7 @@ function TextChat({
                         }}
                         title={m.filename}
                       >
-                        <span className="chat-model-menu-name">{m.filename.replace(/\.gguf$/i, "")}</span>
+                        <span className="chat-model-menu-name">{modelDisplayName(m.filename)}</span>
                         {isActive && <span className="chat-model-menu-badge">Loaded</span>}
                       </button>
                     );
@@ -1125,7 +1126,7 @@ function TextChat({
             <div className="chat-loading">
               <LoaderCircle className="progress-spinner" size={28} aria-hidden="true" />
               <h1 className="chat-home-title">Loading model</h1>
-              <p className="chat-loading-name">{loadingModel.replace(/\.gguf$/i, "")}</p>
+              <p className="chat-loading-name">{modelDisplayName(loadingModel)}</p>
               <p className="chat-loading-note">
                 Starting llama.cpp and loading the weights into memory. This can take up to 30 seconds depending on model size and hardware.
               </p>

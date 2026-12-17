@@ -146,9 +146,17 @@ Known-good image models available from the Model Manager:
 
 | Workspace | Supported model files | Put files in | Notes |
 | :--- | :--- | :--- | :--- |
-| Text Chat | `.gguf` llama.cpp models | `app/llm-models/` | Use single-file GGUF chat/instruct models. Vision models may also require a matching `mmproj` file. |
+| Text Chat | `.gguf` llama.cpp models | `app/llm-models/` | Single files and numbered GGUF sets are supported. Vision models may also require a matching `mmproj` file. |
 | Speech-to-Text | whisper.cpp `.bin` models | `app/speech-models/` | Use Whisper GGML/whisper.cpp model files. |
 | Text-to-Speech | Kokoro `.json` manifests and model assets | `app/tts-models/` / `app/tts-runtime/` | Use the built-in Kokoro setup and Model Manager entries. |
+
+#### Split GGUF and Qwen4 Engram
+
+Keep all parts of one quantization together, with their original names such as `model-00001-of-00002.gguf` and `model-00002-of-00002.gguf`. ULS lists the set once and opens the first part with llama.cpp. Missing parts block loading.
+
+In **Models → Text → Add model**, paste a Hugging Face file link to any part to download the set. Retrying reuses completed parts after checking their sizes and SHA-256 hashes when available. To use local files, link any part in place or select every part when importing a copy.
+
+For Qwen4 models with the `qwen4exp` architecture, keep memory mapping enabled and store the GGUF files on a local SSD. With llama.cpp b13415, ULS enables on-demand reads of the Engram embedding table from the GGUF files. The rest of the model still needs RAM and GPU memory. Leave GPU layers on Auto to let llama.cpp fit the model to available VRAM.
 
 > [!NOTE]
 > Linux release binaries are built for Ubuntu 24.04-era systems and require `glibc 2.38+` plus `GLIBCXX_3.4.32+`. On older Ubuntu/Debian VMs, a model such as CyberRealistic may be valid but the backend can still fail before loading it. Upgrade the VM OS or build the backend from source.
