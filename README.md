@@ -174,6 +174,18 @@ Under **Custom → Advanced**, check **Supported arguments** for the installed b
 
 **Preview launch command** shows the first planned launch. A busy port or backend fallback can change the command. Open properties while the model is loaded to see the actual command. **Save** applies changes at the next launch. **Save & load** starts the model immediately. **Reset** returns to global settings, and **Restore last working settings** retrieves a snapshot after a successful launch. Save to keep either change.
 
+#### Optimize a text model
+
+In **Models → Text → ⋯ → Model properties**, select **Optimize → Run tests**. Allow several minutes and keep the machine's workload steady. Finish any active generation or download first. If this model is already loaded, ULS pauses chat and reloads it with the previous settings when the test finishes or is cancelled.
+
+ULS tests the current settings and up to five alternatives on the same backend at the same context size. It varies CPU threads, batch and micro-batch sizes, GPU placement and KV cache precision. Qwen4 trials can use on-demand Engram reads with memory mapping. Only a built-in prompt is sent to the local server.
+
+Each launch includes a warm-up and two timed samples with prompt reuse disabled. ULS measures processing and generation in tokens per second and ranks configurations by median inference time, excluding startup and warm-up. It repeats the best alternative and the baseline on fresh launches. A working baseline is retained unless the alternative saves at least 3% both overall and on the repeat. Failed, incomplete or cached samples and runs with less than 256 MiB of observed memory headroom are excluded.
+
+Expand a row to see the settings and sampled peak memory use across the system. A dash means the GPU reading is unavailable. Short benchmarks do not measure answer quality or guarantee that longer chats will fit. Lower KV cache precision can affect quality.
+
+The last successful recommendation is stored locally with the model. **Review settings** copies the measured configuration, including the tested context size, to a Custom draft. Choose **Save** or **Save & load** to apply it. Cancelling a test preserves the previous recommendation and launch profile.
+
 > [!NOTE]
 > Linux release binaries are built for Ubuntu 24.04-era systems and require `glibc 2.38+` plus `GLIBCXX_3.4.32+`. On older Ubuntu/Debian VMs, a model such as CyberRealistic may be valid but the backend can still fail before loading it. Upgrade the VM OS or build the backend from source.
 

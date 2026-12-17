@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { Check, Copy, RotateCcw } from "lucide-react";
+import { Check, Copy, Gauge, RotateCcw } from "lucide-react";
 import ModelDialog from "./ModelDialog";
+import ModelOptimization from "./ModelOptimization";
 import { getModelProperties, modelDisplayName, previewLlm, saveModelProfile } from "../services/api";
 
 const modes = { global: "Global settings", auto: "Automatic", custom: "Custom" };
@@ -38,6 +39,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [advanced, setAdvanced] = useState(false);
+  const [showOptimizer, setShowOptimizer] = useState(false);
   const filename = model.filename;
 
   useEffect(() => {
@@ -46,6 +48,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
       if (!active) return;
       setInfo(result);
       setDraft(result.profile || { mode: "global" });
+      if (result.optimizing === filename) setShowOptimizer(true);
     }).catch(err => { if (active) setError(err.message); });
     return () => { active = false; };
   }, [filename]);
@@ -101,11 +104,22 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
     </label>
   );
   const reset = profile => { setDraft(profile); setAdvanced(false); };
+  if (showOptimizer && info) {
+    return <ModelOptimization filename={filename} globals={globals} draft={draft} preview={preview}
+      info={info} onBack={async profile => {
+        if (profile) reset(profile);
+        setShowOptimizer(false);
+        try { setInfo(await getModelProperties(filename)); } catch (err) { setError(err.message); }
+      }} />;
+  }
   return (
     <ModelDialog title="Model properties" subtitle={modelDisplayName(filename)}
       busy={busy} onClose={onClose} footer={<>
         <button type="button" className="model-dialog-link" disabled={!info || busy}
           onClick={() => reset({ mode: "global" })}><RotateCcw size={14} />Reset</button>
+        <button type="button" className="btn" disabled={!preview || busy} onClick={() => setShowOptimizer(true)}>
+          <Gauge size={15} />Optimize
+        </button>
         <button type="button" className="btn" disabled={!preview || busy} onClick={() => save(false)}>Save</button>
         <button type="button" className="btn btn-primary" disabled={!preview || busy} onClick={() => save(true)}>
           {info?.running ? "Save & reload" : "Save & load"}

@@ -443,7 +443,20 @@ export async function getModelProperties(model) {
     fetch("/api/llm/model-settings").then(res => readJsonResponse(res)), getLlmBackends(), getLlmStatus(),
   ]);
   const running = status.ready && status.settings?.model === model ? status.settings : null;
-  return { ...saved.models?.[model], backends: backends.available, running };
+  return { ...saved.models?.[model], backends: backends.available, running, optimizing: status.optimizing };
+}
+
+export function optimizeLlm(model, options, profile) {
+  return postLlm("optimize", { model, globals: launchSettings(options), profile });
+}
+
+export async function getLlmOptimization(signal) {
+  const response = await fetch("/api/llm/optimize", { signal, cache: "no-store" });
+  return readJsonResponse(response, "Could not read optimization progress.");
+}
+
+export function cancelLlmOptimization(id) {
+  return postLlm("optimize/cancel", { id });
 }
 
 export function previewLlm(model, options, profile, signal) {

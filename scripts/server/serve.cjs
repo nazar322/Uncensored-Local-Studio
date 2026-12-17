@@ -18,6 +18,7 @@ const {
 const { ggufDownloadPlan, applyGgufMetadata, downloadGgufParts } = require("./gguf-download.cjs");
 const { normalizeProfile, resolveSettings, parseTuning, availableTuning, commandText, workingProfile, invalid } = require("./llm-launch.cjs");
 const { repositorySource, catalogFor, selectedFiles } = require("./gguf-catalog.cjs");
+const { completionPayload, readSample, readOffload, optimize } = require("./llm-optimize.cjs");
 
 // HTTP keep-alive agent for llama-server (eliminates TCP handshake per request)
 const llmHttpAgent = new http.Agent({
@@ -255,6 +256,9 @@ let llmProcSeq = 0;
 let llmReady = false;
 let llmError = null;
 let llmOperationQueue = Promise.resolve();
+let pendingLlmOperations = 0;
+let activeChats = 0;
+let optimization = null;
 let speechReady = false;
 let speechError = null;
 let speechOperationQueue = Promise.resolve();
@@ -347,7 +351,8 @@ let llmSettings = {
 };
 
 function runExclusiveLlmOperation(operation) {
-  const run = llmOperationQueue.catch(() => {}).then(operation);
+  pendingLlmOperations++;
+  const run = llmOperationQueue.then(operation).finally(() => pendingLlmOperations--);
   llmOperationQueue = run.catch(() => {});
   return run;
 }
@@ -1211,6 +1216,7 @@ function pollNvidiaVram(force = false) {
 
       const [name, usedMb, totalMb] = firstLine.split(",").map(part => part.trim());
       cachedVramInfo = {
+        sampledAt: now,
         gpu_name: name || getGpuInfo().name,
         vram_used_gb: Math.round((parseFloat(usedMb) / 1024) * 100) / 100,
         vram_total_gb: Math.round((parseFloat(totalMb) / 1024) * 100) / 100,
@@ -1289,6 +1295,7 @@ function pollLlamaVram(force = false) {
         return;
       }
       cachedLlamaVramInfo = parseLlamaDeviceMemory(`${stdout || ""}\n${stderr || ""}`);
+      if (cachedLlamaVramInfo) cachedLlamaVramInfo.sampledAt = now;
     }
   );
 }
@@ -2856,8 +2863,9 @@ function pingLlmReady(expectedModel = "") {
   });
 }
 
-async function waitForLlmReady(maxAttempts = 240, expectedProc = llmProc, expectedModel = "") {
+async function waitForLlmReady(maxAttempts = 240, expectedProc = llmProc, expectedModel = "", signal) {
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    signal?.throwIfAborted();
     if (!expectedProc || llmProc !== expectedProc) throw new Error(llmError || "llama.cpp exited during startup.");
     if (await pingLlmReady(expectedModel)) {
       llmReady = true;
@@ -3571,7 +3579,7 @@ function pingBackendReady() {
   });
 }
 
-function requestJson(url, payload = null, timeoutMs = 120000) {
+function requestJson(url, payload = null, timeoutMs = 120000, signal) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
     const data = payload ? Buffer.from(JSON.stringify(payload), "utf8") : null;
@@ -3585,10 +3593,12 @@ function requestJson(url, payload = null, timeoutMs = 120000) {
         "Content-Length": data.length,
       } : {},
       timeout: timeoutMs,
+      signal,
     }, (res) => {
       let body = "";
       res.setEncoding("utf8");
       res.on("data", (chunk) => { body += chunk; });
+      res.on("error", reject);
       res.on("end", () => {
         try {
           const jsonBody = JSON.parse(body || "{}");
@@ -4534,16 +4544,21 @@ function buildLlmLaunch(settings, backend, model, port) {
   return { args, effective, snapshot: workingProfile(effective) };
 }
 
-async function startLlmWithBackend(settings, backend, model) {
+async function startLlmWithBackend(settings, backend, model, trial = null) {
   const { filename } = model;
   assertNoOtherActiveRuntime("text", filename);
-  const launch = buildLlmLaunch(settings, backend, model, PORT_LLM);
+  const launch = trial?.plan || buildLlmLaunch(settings, backend, model, PORT_LLM);
   await killBackend();
   await killOpenVinoWorker();
   await killLlm();
   PORT_LLM = await findAvailableLlmPort();
   llmError = null;
-  const { args, effective } = launch;
+  trial?.signal.throwIfAborted();
+  const { effective } = launch;
+  const args = [...launch.args];
+  // Ask for placement diagnostics only during a search. Keep saved launch
+  // arguments and normal server logs unchanged.
+  if (trial) args[args.indexOf("-lv") + 1] = "4";
   args[args.indexOf("--port") + 1] = String(PORT_LLM);
   llmSettings = { ...effective, launchCommand: commandText(backend.path, args) };
   const spawnEnv = { ...process.env };
@@ -4573,17 +4588,30 @@ async function startLlmWithBackend(settings, backend, model) {
   }
 
   console.log("  [llm] Starting:", backend.path, args.join(" "));
-  const proc = spawn(backend.path, args, { stdio: "pipe", env: spawnEnv });
+  const proc = spawn(backend.path, args, { stdio: "pipe", env: spawnEnv, windowsHide: true });
   const procSeq = ++llmProcSeq;
   llmProc = proc;
+  proc.on("error", err => {
+    if (llmProc !== proc) return;
+    llmError = err.message;
+    llmProc = null;
+    llmReady = false;
+  });
+  let partialLine = "";
+  function logOutput(data, stream, prefix) {
+    if (!trial) return stream.write(prefix + data);
+    const lines = (partialLine + data).split(/\r?\n/);
+    partialLine = lines.pop().slice(-2048);
+    for (const line of lines) readOffload(line, trial.placement);
+  }
   proc.stdout.on("data", (data) => {
     if (llmProc !== proc) return;
-    process.stdout.write("  [llm] " + data.toString());
+    logOutput(data.toString(), process.stdout, "  [llm] ");
   });
   proc.stderr.on("data", (data) => {
     if (llmProc !== proc) return;
     const output = data.toString();
-    process.stderr.write("  [llm-err] " + output);
+    logOutput(output, process.stderr, "  [llm-err] ");
     if (/Vulkan\d+\s*:/i.test(output)) llmSettings.backendMode = "Vulkan GPU";
     else if (/CUDA\d+\s*:/i.test(output)) llmSettings.backendMode = "CUDA GPU";
     else if (/(HIP|ROCm)\d*\s*:/i.test(output)) llmSettings.backendMode = "ROCm GPU";
@@ -4609,7 +4637,7 @@ async function startLlmWithBackend(settings, backend, model) {
     console.log("  [llm] exited with code", code, `(process ${procSeq})`);
   });
 
-  await waitForLlmReady(backend.key === "cpu" ? 720 : 360, proc, filename);
+  await waitForLlmReady(backend.key === "cpu" ? 720 : 360, proc, filename, trial?.signal);
   return launch.snapshot;
 }
 
@@ -5799,9 +5827,22 @@ function readBody(req) {
   });
 }
 
+const blockedWhileOptimizing = new Set([
+  "/api/llm/start", "/api/llm/stop", "/api/llm/chat", "/api/llm/benchmark",
+  "/api/llm/model-settings", "/api/llm/delete-model", "/api/llm/download-model",
+  "/api/llm/import-model", "/api/move-model", "/api/link-model", "/api/restart-backend",
+]);
+function optimizationConflict(req, res) {
+  if (optimization?.state.status !== "running" || req.method !== "POST" ||
+      !blockedWhileOptimizing.has(req.url.split("?")[0])) return false;
+  json(res, 409, { ok: false, error: "Wait for optimization to finish or cancel it in Model properties." });
+  return true;
+}
+
 async function readJsonBody(req, res) {
   try {
-    return await readBody(req);
+    const body = await readBody(req);
+    return optimizationConflict(req, res) ? null : body;
   } catch (err) {
     json(res, err.message.includes("too large") ? 413 : 400, { ok: false, error: err.message });
     return null;
@@ -6105,8 +6146,131 @@ function json(res, code, obj) {
   res.end(body);
 }
 
+// Run each trial on the selected backend with no automatic fallback. A failed
+// configuration must never inherit timings from a different launch.
+async function measureLlmTrial(plan, backend, model, state, signal) {
+  const placement = {};
+  const result = { placement, samples: [], peakRamMiB: 0, peakVramMiB: null };
+  const started = Date.now();
+  const sampleMemory = () => {
+    const ramMiB = Math.round((os.totalmem() - os.freemem()) / 2 ** 20);
+    const gpu = backend.key === "cpu" ? null : getNvidiaVram() || getLlamaVram();
+    // Ignore samples left in the telemetry cache by a previous configuration.
+    const vramMiB = gpu?.sampledAt >= started && gpu.vram_used_gb > 0 ? Math.round(gpu.vram_used_gb * 1024) : null;
+    state.memory = { ramMiB, vramMiB };
+    result.peakRamMiB = Math.max(result.peakRamMiB, ramMiB);
+    if (vramMiB) result.peakVramMiB = Math.max(result.peakVramMiB || 0, vramMiB);
+    if (state.ramMiB - ramMiB < 256 || (vramMiB && gpu.vram_total_gb * 1024 - vramMiB < 256)) {
+      result.lowMemory = true;
+    }
+  };
+  const poll = setInterval(() => {
+    if (backend.key === "cuda") pollNvidiaVram(true);
+    sampleMemory();
+  }, 1500);
+  try {
+    await startLlmWithBackend(plan.effective, backend, model, { plan, signal, placement });
+    result.loadMs = Date.now() - started;
+    if (backend.key === "cuda") pollNvidiaVram(true);
+    const url = `http://127.0.0.1:${PORT_LLM}`;
+    const props = await requestJson(url + "/props", null, 10000, signal);
+    const actualContext = props.default_generation_settings?.n_ctx;
+    if (actualContext && actualContext !== plan.effective.contextSize) {
+      throw new Error("The backend changed the context size during fitting.");
+    }
+    state.phase = "Warming up";
+    await requestJson(url + "/completion", completionPayload(true), 120000, signal);
+    sampleMemory();
+    for (let i = 1; i <= 2; i++) {
+      state.phase = `Measuring ${i} of 2`;
+      const response = await requestJson(url + "/completion", completionPayload(false), 120000, signal);
+      result.samples.push(readSample(response));
+      sampleMemory();
+    }
+    return result;
+  } finally {
+    clearInterval(poll);
+    await killLlm();
+  }
+}
+
+function beginOptimization(body) {
+  const model = textModelForLoad(body.model);
+  const { filename } = model;
+  assertNoOtherActiveRuntime("text", filename);
+  if (pendingLlmOperations || activeChats || generationState.active || downloadState.active || (llmProc && !llmReady)) {
+    throw Object.assign(new Error("Finish the current generation, download or model operation first."), { statusCode: 409 });
+  }
+  const { settings, sortedCandidates } = prepareLlm(model, body.globals || {}, body.profile);
+  const backend = sortedCandidates[0];
+  const base = buildLlmLaunch(settings, backend, model, PORT_LLM).effective;
+  const previous = { settings: { ...llmSettings }, error: llmError, ready: llmReady };
+  const originalBackend = sortedCandidates.find(b => b.key === previous.settings.backendKey);
+  if (previous.ready && !originalBackend) throw invalid("Unload the current model before optimizing.");
+  const supports = flag => llamaServerSupportsFlag(backend.path, flag);
+  const hardware = {
+    cores: getPhysicalCores(), logical: os.cpus().length || 1,
+    fit: supports("--fit") && supports("--fit-target"),
+    lazy: model.architecture === "qwen4exp" && supports("--load-mode") && supports("--lazy-mode"),
+  };
+  if (model.architecture === "qwen4exp" && !base.engramOnDemand && model.sizeBytes > os.totalmem()) {
+    throw invalid("This Qwen4 model is larger than system RAM. Enable memory mapping and on-demand Engram reads before optimizing.");
+  }
+  const controller = new AbortController();
+  const { signal } = controller;
+  const state = {
+    id: require("node:crypto").randomUUID(), model: filename, status: "running",
+    startedAt: new Date().toISOString(), phase: "Preparing", results: [], finished: 0, total: 8,
+    backend: backend.key, contextSize: base.contextSize, cores: hardware.cores,
+    ramMiB: Math.round(os.totalmem() / 2 ** 20), wasLoaded: previous.ready,
+    gpu: backend.key !== "cpu" ? getGpuInfo().name : null,
+  };
+  optimization = { state, controller, previous };
+  const run = async () => {
+    let outcome;
+    try {
+      outcome = await optimize({
+        base, hardware, signal, state,
+        build: changes => buildLlmLaunch({ ...settings, contextSize: base.contextSize, ...changes }, backend, model, PORT_LLM),
+        measure: plan => measureLlmTrial(plan, backend, model, state, signal),
+      });
+    } catch (err) {
+      if (!signal.aborted) state.error = err.message;
+    }
+    state.phase = previous.ready ? "Restoring model" : "Finishing";
+    state.memory = null;
+    state.current = "";
+    if (previous.ready) {
+      try {
+        await startLlmWithBackend(previous.settings, originalBackend, model);
+        llmSettings = { ...previous.settings, launchCommand: llmSettings.launchCommand };
+      } catch (err) {
+        await killLlm();
+        state.restoreError = `Could not reload the previous settings. ${err.message}`;
+      }
+    } else {
+      llmSettings = previous.settings;
+      llmError = previous.error;
+    }
+    state.completedAt = new Date().toISOString();
+    state.status = signal.aborted ? "cancelled" : outcome ? "completed" : "failed";
+    if (state.status === "completed") {
+      Object.assign(state, outcome);
+      // Store the recommendation separately. Applying it is an explicit action
+      // in Model properties and never changes another model or global settings.
+      updateLlmModelSettings(filename, { lastOptimization: state });
+    }
+  };
+  runExclusiveLlmOperation(run).catch(err => {
+    state.status = "failed";
+    state.error = err.message;
+  });
+  return state;
+}
+
 // ── HTTP Server ───────────────────────────────────────────────────────────────
 const server = http.createServer(async (req, res) => {
+  if (optimizationConflict(req, res)) return;
   // CORS preflight
   if (req.method === "OPTIONS") {
     res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Allow-Methods": "GET,POST" });
@@ -6185,13 +6349,15 @@ const server = http.createServer(async (req, res) => {
   if (req.url === "/api/llm/status" && req.method === "GET") {
     const backend = getLlmBackend();
     const probe = getLlmBackendProbe();
+    const active = optimization?.state.status === "running" ? optimization : null;
     return json(res, 200, {
-      ready: llmReady,
-      running: llmProc !== null,
+      ready: !active && llmReady,
+      running: active ? active.previous.ready : llmProc !== null,
+      optimizing: active?.state.model || null,
       port: PORT_LLM,
       preferredPort: PREFERRED_LLM_PORT,
-      error: llmError,
-      settings: llmSettings,
+      error: active ? null : llmError,
+      settings: active?.previous.settings || llmSettings,
       backendInstalled: Boolean(backend),
       backendMode: backend?.mode || "",
       backendPath: backend?.path || "",
@@ -6211,6 +6377,33 @@ const server = http.createServer(async (req, res) => {
 
   if (req.url === "/api/llm/model-settings" && req.method === "GET") {
     return json(res, 200, { ok: true, ...getPersistedLlmModelSettings() });
+  }
+
+  if (req.url === "/api/llm/optimize" && req.method === "GET") {
+    return json(res, 200, { ok: true, job: optimization?.state || null });
+  }
+
+  if (req.url === "/api/llm/optimize" && req.method === "POST") {
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    try {
+      return json(res, 202, { ok: true, job: beginOptimization(body) });
+    } catch (err) {
+      return json(res, err.code === "INVALID_TEXT_MODEL" ? 400 : jsonErrorStatus(err), { ok: false, error: err.message });
+    }
+  }
+
+  if (req.url === "/api/llm/optimize/cancel" && req.method === "POST") {
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    if (!optimization || body.id !== optimization.state.id) {
+      return json(res, 409, { ok: false, error: "This optimization has ended." });
+    }
+    if (optimization.state.status === "running") {
+      optimization.controller.abort();
+      optimization.state.cancelling = true;
+    }
+    return json(res, 200, { ok: true, job: optimization.state });
   }
 
   if ((req.url === "/api/llm/model-settings" || req.url === "/api/llm/preview") && req.method === "POST") {
@@ -7064,6 +7257,8 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     const body = await readJsonBody(req, res);
     if (!body) return;
     if (!llmReady) return json(res, 409, { ok: false, error: "Load a text model before sending a message." });
+    activeChats++;
+    res.once("close", () => activeChats--);
     await doLlmChat(req, res, body);
     return;
   }
