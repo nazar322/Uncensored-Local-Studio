@@ -457,24 +457,6 @@ function Settings({
     }));
   };
 
-  const buildTextStartOptions = (settings) => ({
-    threads: settings?.threads || specs?.cpu_cores_physical || 4,
-    contextSize: settings?.contextSize ?? 0,
-    gpuLayers: settings?.gpuLayers ?? -1,
-    enableThinking: settings?.enableThinking === true,
-    flashAttn: settings?.flashAttn,
-    cacheTypeK: settings?.cacheTypeK,
-    cacheTypeV: settings?.cacheTypeV,
-    mlock: settings?.mlock,
-    mmap: settings?.mmap,
-    cachePrompt: settings?.cachePrompt,
-    defragThold: settings?.defragThold,
-    batchSize: settings?.batchSize,
-    ubatchSize: settings?.ubatchSize,
-    performanceProfile: settings?.performanceProfile,
-    preferredBackend: settings?.preferredBackend,
-  });
-
   const handleBenchmarkTextBackend = async () => {
     const model = llmStatus.settings?.model;
     if (!model) {
@@ -484,8 +466,7 @@ function Settings({
     setBenchmarkBusy(true);
     try {
       const result = await benchmarkLlm(model, {
-        contextSize: Math.min(2048, Number(pendingTextSettings?.contextSize) || 2048),
-        gpuLayers: pendingTextSettings?.gpuLayers ?? -1,
+        ...pendingTextSettings,
         includeCpu: true,
       });
       const winner = result.winner;
@@ -528,10 +509,9 @@ function Settings({
     if (!reload) return;
 
     try {
+      await startLlm(status.settings.model, nextSettings);
       setPendingTextSettings(nextSettings);
       setTextSettings(nextSettings);
-      await stopLlm();
-      await startLlm(status.settings.model, buildTextStartOptions(nextSettings));
     } catch (err) {
       await showAlert({
         title: "Reload Failed",
@@ -975,10 +955,10 @@ function Settings({
               <Choice
                 label="Text backend"
                 value={pendingTextSettings.preferredBackend || "auto"}
-                options={llmBackends.available.map((backend) => ({
+                options={[{ id: "auto", label: "Auto" }, ...llmBackends.available.map((backend) => ({
                   id: backend.key,
                   label: backend.key === "cpu" ? "CPU only" : backend.key.toUpperCase(),
-                }))}
+                }))]}
                 onSelect={(key) => updateTextSetting("preferredBackend", key)}
               />
             </SettingRow>
@@ -992,13 +972,13 @@ function Settings({
               onChange={(e) => updateTextSetting("threads", parseInt(e.target.value))}
             />
           </SettingRow>
-          <SettingRow title="GPU layers" description="50 puts all layers on the GPU">
+          <SettingRow title="GPU layers" description="Auto fits the model to available GPU memory">
             <Slider
               label="GPU layers"
               value={gpuLayersValue}
               min={0}
               max={50}
-              display={pendingTextSettings.gpuLayers === -1 ? "All" : pendingTextSettings.gpuLayers}
+              display={pendingTextSettings.gpuLayers === -1 ? "Auto" : pendingTextSettings.gpuLayers}
               onChange={(e) => {
                 const val = parseInt(e.target.value);
                 updateTextSetting("gpuLayers", val >= 50 ? -1 : val);

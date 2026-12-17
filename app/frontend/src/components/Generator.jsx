@@ -173,14 +173,7 @@ function Generator({
           return;
         }
         
-        const cores = textSettings?.threads || specs?.cpu_cores_physical || 4;
-        const context = textSettings?.contextSize || 2048;
-        await startLlm(targetModel, {
-          threads: cores,
-          contextSize: context,
-          gpuLayers: -1,
-          preferredBackend: textSettings?.preferredBackend
-        });
+        await startLlm(targetModel, textSettings);
       }
       
       const systemPrompt = "You are a helpful assistant. Rewrite the user's image prompt to be more descriptive and detailed for image generation. Keep it under 80 words. Output ONLY the rewritten prompt, no explanation or introductory text.";

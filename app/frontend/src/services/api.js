@@ -66,12 +66,14 @@ export function normalizeModel(model) {
     resolution: model?.resolution || "",
     isProjector: Boolean(model?.isProjector),
     partCount: model?.partCount || 1,
+    profileMode: model?.profileMode || "global",
     missingParts: model?.missingParts || [],
     // Set by the local server: where a linked-in-place file lives, whether it went missing,
     // and what the file's header says it is ("image" | "text" | "speech")
     linkedFrom: model?.linkedFrom || "",
     missing: Boolean(model?.missing),
     detectedKind: model?.detectedKind || "",
+    architecture: model?.architecture || "",
   };
 }
 
@@ -365,8 +367,7 @@ export async function benchmarkLlm(model, options = {}) {
       backends: options.backends,
       includeCpu: options.includeCpu,
       prompt: options.prompt,
-      contextSize: options.contextSize,
-      gpuLayers: options.gpuLayers,
+      ...launchSettings(options),
     }),
   });
   return await readJsonResponse(res, "The local server returned invalid benchmark data.");
@@ -419,30 +420,38 @@ export async function searchHuggingFaceModels(query = "", filters = [], page = 1
   };
 }
 
-export async function startLlm(model, options = {}) {
-  const res = await fetch("/api/llm/start", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model,
-      threads: options.threads,
-      contextSize: options.contextSize,
-      gpuLayers: options.gpuLayers,
-      enableThinking: options.enableThinking,
-      flashAttn: options.flashAttn,
-      cacheTypeK: options.cacheTypeK,
-      cacheTypeV: options.cacheTypeV,
-      mlock: options.mlock,
-      mmap: options.mmap,
-      cachePrompt: options.cachePrompt,
-      defragThold: options.defragThold,
-      batchSize: options.batchSize,
-      ubatchSize: options.ubatchSize,
-      performanceProfile: options.performanceProfile,
-      preferredBackend: options.preferredBackend,
-    }),
+// Keep prompt and sampling settings out of launch requests and previews.
+function launchSettings(options = {}) {
+  const keys = ["threads", "contextSize", "gpuLayers", "enableThinking", "flashAttn", "cacheTypeK",
+    "cacheTypeV", "mlock", "mmap", "cachePrompt", "batchSize", "ubatchSize", "performanceProfile", "preferredBackend"];
+  return Object.fromEntries(keys.map(key => [key, options[key]]));
+}
+
+async function postLlm(endpoint, body, signal) {
+  const res = await fetch(`/api/llm/${endpoint}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
   });
-  return await readJsonResponse(res, "The local server returned an invalid text backend response.");
+  return readJsonResponse(res);
+}
+
+export function startLlm(model, options) {
+  return postLlm("start", { model, ...launchSettings(options) });
+}
+
+export async function getModelProperties(model) {
+  const [saved, backends, status] = await Promise.all([
+    fetch("/api/llm/model-settings").then(res => readJsonResponse(res)), getLlmBackends(), getLlmStatus(),
+  ]);
+  const running = status.ready && status.settings?.model === model ? status.settings : null;
+  return { ...saved.models?.[model], backends: backends.available, running };
+}
+
+export function previewLlm(model, options, profile, signal) {
+  return postLlm("preview", { model, globals: launchSettings(options), profile }, signal);
+}
+
+export function saveModelProfile(model, options, profile) {
+  return postLlm("model-settings", { model, globals: launchSettings(options), profile });
 }
 
 export async function stopLlm() {
@@ -632,6 +641,14 @@ export async function searchWeb(query, options = {}) {
     }),
   });
   return await readJsonResponse(res, "The local server returned an invalid web search response.");
+}
+
+export function getDownloadOptions(url, library, signal) {
+  return postLlm("download-options", { url, library }, signal);
+}
+
+export function downloadSelection(url, library, selection) {
+  return postLlm("download-model", { url, library, selection });
 }
 
 export async function downloadLlmModel(url, filename = null, companion = null) {

@@ -16,6 +16,8 @@ const {
   ggufParts, selectGgufFile, ggufSize, hasGgufHeader, inspectGguf, requireGguf, listGgufModels, ggufLoadOptions,
 } = require("./gguf.cjs");
 const { ggufDownloadPlan, applyGgufMetadata, downloadGgufParts } = require("./gguf-download.cjs");
+const { normalizeProfile, resolveSettings, parseTuning, availableTuning, commandText, workingProfile, invalid } = require("./llm-launch.cjs");
+const { repositorySource, catalogFor, selectedFiles } = require("./gguf-catalog.cjs");
 
 // HTTP keep-alive agent for llama-server (eliminates TCP handshake per request)
 const llmHttpAgent = new http.Agent({
@@ -2043,6 +2045,7 @@ function detectedKindFor(fullPath, link = {}) {
 
 function getLlmModels() {
   if (!fs.existsSync(LLM_MODELS)) return [];
+  const saved = getPersistedLlmModelSettings().models || {};
   return listGgufModels(LLM_MODELS, readdirVisible(LLM_MODELS)).map(model => {
     const { filename, modelPath, parts, missingParts, sizeBytes, detectedKind } = model;
     return {
@@ -2055,6 +2058,8 @@ function getLlmModels() {
       detectedKind,
       ...describeLinkedModel(modelPath),
       partCount: parts.length,
+      profileMode: saved[filename]?.profile?.mode || "global",
+      architecture: model.architecture,
       missingParts,
       missing: missingParts.length > 0,
     };
@@ -4274,19 +4279,27 @@ function textModelForLoad(name) {
   }
 }
 
-async function startLlm(settings = {}) {
-  const model = textModelForLoad(settings.model);
+function prepareLlm(model, globals, draft) {
   const { filename, architecture } = model;
   if (LLAMA_CPP_UNSUPPORTED_ARCHITECTURES[architecture]) {
-    throw new Error(`${filename}: ${LLAMA_CPP_UNSUPPORTED_ARCHITECTURES[architecture]}`);
+    throw invalid(`${filename}: ${LLAMA_CPP_UNSUPPORTED_ARCHITECTURES[architecture]}`);
   }
 
   const candidates = getLlmBackendCandidates();
   if (candidates.length === 0) {
-    throw new Error("llama.cpp is not installed. Run the platform setup script to install the text backend.");
+    throw invalid("No working llama.cpp backend is available. Run setup to install one.");
   }
   const persistedSettings = getLlmModelSettings(filename);
-  const preferredBackend = String(settings.preferredBackend || persistedSettings.preferredBackend || "").toLowerCase();
+  const profile = normalizeProfile(draft ?? persistedSettings.profile);
+  const settings = resolveSettings(globals, profile);
+  if (Object.hasOwn(persistedSettings, "projector")) settings.mmproj = persistedSettings.projector;
+  if (settings.lazyMode === "on" && !settings.mmap) throw invalid("On-demand reads require memory mapping.");
+  if (settings.lazyMode !== "auto" && architecture !== "qwen4exp") throw invalid("This model has no Qwen4 Engram table.");
+  const preferredBackend = settings.preferredBackend === "auto" && !globals.preferredBackend && profile.mode === "global"
+    ? persistedSettings.preferredBackend : settings.preferredBackend;
+  if (profile.overrides?.preferredBackend && preferredBackend !== "auto" && !candidates.some(b => b.key === preferredBackend)) {
+    throw invalid("The model's saved backend is unavailable. Choose Auto or another installed backend.");
+  }
   const sortedCandidates = preferredBackend
     ? [...candidates].sort((a, b) => {
         if (a.key === preferredBackend && b.key !== preferredBackend) return -1;
@@ -4295,16 +4308,26 @@ async function startLlm(settings = {}) {
       })
     : candidates;
 
+  return { settings, profile, sortedCandidates };
+}
+
+async function startLlm(globals = {}, retryContext) {
+  const model = textModelForLoad(globals.model);
+  const { filename } = model;
+  const { settings, sortedCandidates } = prepareLlm(model, globals);
+  if (retryContext) settings.contextSize = retryContext;
+  assertNoOtherActiveRuntime("text", filename);
   const failures = [];
   for (const backend of sortedCandidates) {
     for (const profile of buildLlmLoadProfiles(settings, backend)) {
       try {
-        await startLlmWithBackend({ ...settings, __loadProfile: profile }, backend, model);
+        const snapshot = await startLlmWithBackend({ ...settings, __loadProfile: profile }, backend, model);
         llmSettings.backendFallbacks = failures;
         updateLlmModelSettings(filename, {
           // Only pin the backend when the first choice worked; a CPU fallback after a
           // failed GPU start must not become the permanent preference.
           ...(failures.length === 0 ? { preferredBackend: backend.key } : {}),
+          ...(profile.name === "requested" ? { lastWorkingProfile: snapshot } : {}),
           lastBackendMode: llmSettings.backendMode,
           lastBackendBinary: llmSettings.backendBinary,
           lastSettings: {
@@ -4320,6 +4343,7 @@ async function startLlm(settings = {}) {
         });
         return;
       } catch (err) {
+        if (err.code === "INVALID_LAUNCH" && !failures.length) throw err;
         const message = err.message || String(err);
         failures.push({
           backend: backend.mode,
@@ -4353,84 +4377,52 @@ function llamaServerSupportsFlag(binaryPath, flag) {
       });
       help = `${result.stdout || ""}\n${result.stderr || ""}`;
     } catch (_) {}
-    llamaServerHelpCache.set(binaryPath, help);
+    llamaServerHelpCache.set(binaryPath, new Set(help.split(/[\s,]+/)));
   }
-  return llamaServerHelpCache.get(binaryPath).includes(flag);
+  return llamaServerHelpCache.get(binaryPath).has(flag);
 }
 
-async function startLlmWithBackend(settings = {}, backend, model = textModelForLoad(settings.model)) {
+// Preview and start use the same resolved settings, projector and ordered argv.
+function buildLlmLaunch(settings, backend, model, port) {
   const { filename, modelPath, architecture, parts } = model;
-
-  if (!backend) {
-    throw new Error("llama.cpp is not installed. Run the platform setup script to install the text backend.");
-  }
-
-  assertNoOtherActiveRuntime("text", filename);
-  await killBackend();
-  await killOpenVinoWorker();
-  await killLlm();
-  PORT_LLM = await findAvailableLlmPort();
-  llmError = null;
-
+  const supports = flag => llamaServerSupportsFlag(backend.path, flag);
   const loadProfile = settings.__loadProfile || {};
-  let contextSize = Number(loadProfile.contextSize ?? settings.contextSize);
-  if (!contextSize || contextSize <= 0) {
-    const isGpu = backend.mode.includes("GPU") || backend.mode.includes("CUDA") || backend.mode.includes("Vulkan") || backend.mode.includes("Metal") || backend.mode.startsWith("Auto");
-    contextSize = chooseAutoContext(filename, isGpu);
-    console.log(`  [llm] Auto-selected context size: ${contextSize} tokens based on memory limits.`);
-  } else {
-    contextSize = Math.max(512, Math.min(32768, contextSize));
-  }
-
-  const isSyclBackend = backend.mode.includes("SYCL") || path.basename(path.dirname(backend.path)).toLowerCase() === "sycl";
-  const requestedGpuLayers = Number.isFinite(Number(loadProfile.gpuLayers ?? settings.gpuLayers)) ? Number(loadProfile.gpuLayers ?? settings.gpuLayers) : -1;
-  const effectiveGpuLayers = isSyclBackend ? getStableSyclGpuLayers(filename, requestedGpuLayers) : requestedGpuLayers;
-  const effectiveFlashAttn = isSyclBackend ? false : (loadProfile.flashAttn ?? (settings.flashAttn !== false));
-  const effectiveCacheTypeK = isSyclBackend ? "q4_0" : loadProfile.cacheTypeK || settings.cacheTypeK || llmSettings.cacheTypeK || "q8_0";
-  const effectiveCacheTypeV = isSyclBackend ? "q4_0" : loadProfile.cacheTypeV || settings.cacheTypeV || llmSettings.cacheTypeV || "q8_0";
-  const effectiveBatchSize = isSyclBackend ? Math.min(256, Number(loadProfile.batchSize ?? settings.batchSize) || llmSettings.batchSize || 512) : Number(loadProfile.batchSize ?? settings.batchSize) || llmSettings.batchSize || 512;
-  const effectiveUbatchSize = isSyclBackend ? Math.min(256, Number(loadProfile.ubatchSize ?? settings.ubatchSize) || llmSettings.ubatchSize || 512) : Number(loadProfile.ubatchSize ?? settings.ubatchSize) || llmSettings.ubatchSize || 512;
-  const effectiveEnableThinking = isSyclBackend && effectiveGpuLayers === 0 ? false : (loadProfile.enableThinking ?? (settings.enableThinking === true));
-
-  llmSettings = {
-    ...llmSettings,
-    model: filename,
-    partCount: parts.length,
-    architecture,
-    threads: Math.max(1, Math.min(64, Number(settings.threads) || llmSettings.threads)),
-    contextSize: contextSize,
-    gpuLayers: effectiveGpuLayers,
-    requestedGpuLayers,
-    backendMode: backend.mode,
-    backendBinary: path.basename(backend.path),
+  const cpu = backend.key === "cpu" || backend.mode === "CPU";
+  const isSyclBackend = backend.key === "sycl";
+  const requestedGpuLayers = cpu ? 0 : Number(loadProfile.gpuLayers ?? settings.gpuLayers);
+  const gpuLayers = isSyclBackend ? getStableSyclGpuLayers(filename, requestedGpuLayers) : requestedGpuLayers;
+  const context = Number(loadProfile.contextSize ?? settings.contextSize);
+  const batchSize = Math.max(64, Math.min(isSyclBackend ? 256 : 2048, Number(loadProfile.batchSize ?? settings.batchSize) || 512));
+  const effective = {
+    ...settings,
+    model: filename, partCount: parts.length, architecture,
+    backendMode: backend.mode, backendKey: backend.key, backendBinary: path.basename(backend.path),
     loadProfile: loadProfile.name || "requested",
-    enableThinking: effectiveEnableThinking,
+    threads: Math.max(1, Math.min(64, Number(settings.threads) || 4)),
+    contextSize: context > 0 ? Math.max(512, Math.min(32768, context)) : chooseAutoContext(filename, !cpu),
+    requestedGpuLayers, gpuLayers,
+    batchSize, ubatchSize: Math.max(32, Math.min(batchSize, Number(loadProfile.ubatchSize ?? settings.ubatchSize) || 512)),
+    flashAttn: !isSyclBackend && (loadProfile.flashAttn ?? settings.flashAttn),
+    cacheTypeK: isSyclBackend ? "q4_0" : loadProfile.cacheTypeK || settings.cacheTypeK,
+    cacheTypeV: isSyclBackend ? "q4_0" : loadProfile.cacheTypeV || settings.cacheTypeV,
+    mlock: cpu && settings.mlock,
+    enableThinking: !(isSyclBackend && gpuLayers === 0) && (loadProfile.enableThinking ?? settings.enableThinking),
     supportsThinking: /deepseek|qwen3|gemma-4|gemma4|think|r1|e2b|reasoning/i.test(filename),
-    // New performance settings
-    flashAttn: effectiveFlashAttn,
-    cacheTypeK: effectiveCacheTypeK,
-    cacheTypeV: effectiveCacheTypeV,
-    mlock: settings.mlock || llmSettings.mlock || false,
-    mmap: settings.mmap !== false,
-    cachePrompt: settings.cachePrompt !== false && llmSettings.cachePrompt !== false,
-    defragThold: Number(settings.defragThold) || llmSettings.defragThold || 0.1,
-    batchSize: Math.max(128, Math.min(2048, effectiveBatchSize)),
-    ubatchSize: Math.max(128, Math.min(2048, effectiveUbatchSize)),
-    performanceProfile: settings.performanceProfile || llmSettings.performanceProfile || "balanced",
   };
+  delete effective.__loadProfile;
 
   let mmprojPath = null;
   const lowerFilename = filename.toLowerCase();
   const isMultimodal = isVisionModelFilename(lowerFilename);
 
-  if (isMultimodal) {
+  if ((isMultimodal || settings.mmproj) && settings.mmproj !== null) {
     if (settings.mmproj) {
       const customProjPath = path.join(LLM_MODELS, path.basename(settings.mmproj));
       if (fs.existsSync(customProjPath)) {
         mmprojPath = customProjPath;
       }
     }
-    if (!mmprojPath) {
+    if (!mmprojPath && !settings.mmproj) {
       try {
         const files = readdirVisible(LLM_MODELS);
         let bestMatch = null;
@@ -4486,58 +4478,74 @@ async function startLlmWithBackend(settings = {}, backend, model = textModelForL
   const args = [
     "--model", modelPath,
     "--host", "127.0.0.1",
-    "--port", String(PORT_LLM),
+    "--port", String(port),
     "-lv", "1",
-    "--ctx-size", String(llmSettings.contextSize),
-    "--threads", String(llmSettings.threads),
-    "--n-gpu-layers", String(llmSettings.gpuLayers),
+    "--ctx-size", String(effective.contextSize),
+    "--threads", String(effective.threads),
+    "--n-gpu-layers", String(effective.gpuLayers),
     "--parallel", "1",
-    "--cache-type-k", String(llmSettings.cacheTypeK),   // ✅ KV cache quantization K
-    "--cache-type-v", String(llmSettings.cacheTypeV),   // ✅ KV cache quantization V
-    "--cache-prompt",                        // ✅ Prompt caching for multi-turn (major UX win)
+    "--cache-type-k", String(effective.cacheTypeK),   // ✅ KV cache quantization K
+    "--cache-type-v", String(effective.cacheTypeV),   // ✅ KV cache quantization V
     "--ctx-checkpoints", "8",                // ✅ Context shifting recovery
     "--poll", "30",                          // ✅ More aggressive polling
     "--metrics",                             // ✅ Metrics endpoint for tuning
-    "--batch-size", String(llmSettings.batchSize),       // ✅ Prompt processing batch
-    "--ubatch-size", String(llmSettings.ubatchSize),     // ✅ Micro-batch size
+    "--batch-size", String(effective.batchSize),       // ✅ Prompt processing batch
+    "--ubatch-size", String(effective.ubatchSize),     // ✅ Micro-batch size
   ];
-  if (llmSettings.flashAttn) {
-    args.push("--flash-attn", "on");
-  }
+  if (effective.cachePrompt) args.push("--cache-prompt");
+  else if (supports("--no-cache-prompt")) args.push("--no-cache-prompt");
+  if (effective.flashAttn || supports("--flash-attn")) args.push("--flash-attn", effective.flashAttn ? "on" : "off");
   if (isSyclBackend) {
     args.push("--no-warmup");
   }
   
-  // CPU mode: lock memory to prevent OS paging (critical for consistent speed)
-  const isGpuMode = backend.mode.includes("GPU") || backend.mode.includes("CUDA") ||
-                    backend.mode.includes("HIP") || backend.mode.includes("ROCm") ||
-                    backend.mode.includes("Vulkan") || backend.mode.includes("Metal") ||
-                    backend.mode.includes("SYCL");
-  const loading = ggufLoadOptions(architecture, {
-    mmap: llmSettings.mmap,
-    mlock: !isGpuMode && llmSettings.mlock,
-    gpuLayers: llmSettings.gpuLayers,
-  }, flag => llamaServerSupportsFlag(backend.path, flag));
+  if (effective.lazyMode !== "auto" && (!supports("--lazy-mode") || !supports("--load-mode"))) {
+    throw invalid("This backend does not support explicit lazy loading.");
+  }
+  const loading = ggufLoadOptions(architecture, effective, supports);
   args.push(...loading.args);
-  llmSettings.engramOnDemand = loading.engramOnDemand;
+  effective.engramOnDemand = loading.engramOnDemand;
+  if (effective.engramOnDemand) effective.mlock = false;
   
-  if (llmSettings.enableThinking === false) {
+  if (effective.enableThinking === false) {
     args.push("--reasoning", "off");           // ✅ Disable reasoning/thinking completely
-  } else if (llmSettings.supportsThinking) {
+  } else if (effective.supportsThinking) {
     args.push("--reasoning", "on");            // ✅ Enable reasoning for supported models
   }
-  if (llmSettings.enableThinking === true && llmSettings.supportsThinking) {
+  if (effective.enableThinking === true && effective.supportsThinking) {
     args.push("--reasoning-format", "deepseek"); // ✅ Extract thoughts into reasoning_content
   }
   if (mmprojPath) {
     args.push("--mmproj", mmprojPath);
   }
-  llmSettings.supportsVision = Boolean(mmprojPath);
-  llmSettings.mmproj = mmprojPath ? path.basename(mmprojPath) : null;
-  llmSettings.visionMode = mmprojPath ? "mmproj" : "none";
-  llmSettings.visionStatus = mmprojPath
+  effective.supportsVision = Boolean(mmprojPath);
+  effective.mmproj = mmprojPath ? path.basename(mmprojPath) : null;
+  effective.visionMode = mmprojPath ? "mmproj" : "none";
+  effective.visionStatus = mmprojPath
     ? `Using projector ${path.basename(mmprojPath)}`
     : (isMultimodal ? "Matching mmproj projector not found" : "Model is text-only");
+  const extra = parseTuning(settings.extraArgs, supports, args);
+  if (extra.includes("--cpu-moe") || extra.includes("--n-cpu-moe")) {
+    if (gpuLayers < 0) throw invalid("Set a fixed GPU layer count before assigning MoE weights to the CPU.");
+  }
+  args.push(...extra);
+  effective.launchCommand = commandText(backend.path, args);
+  // Validate the resolved snapshot before replacing any running model.
+  return { args, effective, snapshot: workingProfile(effective) };
+}
+
+async function startLlmWithBackend(settings, backend, model) {
+  const { filename } = model;
+  assertNoOtherActiveRuntime("text", filename);
+  const launch = buildLlmLaunch(settings, backend, model, PORT_LLM);
+  await killBackend();
+  await killOpenVinoWorker();
+  await killLlm();
+  PORT_LLM = await findAvailableLlmPort();
+  llmError = null;
+  const { args, effective } = launch;
+  args[args.indexOf("--port") + 1] = String(PORT_LLM);
+  llmSettings = { ...effective, launchCommand: commandText(backend.path, args) };
   const spawnEnv = { ...process.env };
   const backendDir = path.dirname(backend.path);
   
@@ -4602,6 +4610,7 @@ async function startLlmWithBackend(settings = {}, backend, model = textModelForL
   });
 
   await waitForLlmReady(backend.key === "cpu" ? 720 : 360, proc, filename);
+  return launch.snapshot;
 }
 
 async function startBackend(settings = {}) {
@@ -5300,7 +5309,17 @@ function getModelDownloadUrlIssue(url) {
   return "";
 }
 
-async function startSplitDownload(files) {
+async function getGgufCatalog(body) {
+  const source = repositorySource(body.url);
+  const pin = body.selection?.sha;
+  if (pin && !/^[0-9a-f]{40}$/i.test(pin)) throw new Error("Invalid repository revision.");
+  const revision = encodeURIComponent(pin || source.revision);
+  const detail = await requestHttpsJson(`https://huggingface.co/api/models/${source.repo}/revision/${revision}?blobs=true`);
+  const catalog = catalogFor(source, detail, LLM_MODELS, body.library === true);
+  return { catalog, detail };
+}
+
+async function startGgufDownload(files, selection = null) {
   const controller = new AbortController();
   const state = {
     active: true, kind: "text", filename: files[0].filename, part: 1, partCount: files.length,
@@ -5310,13 +5329,16 @@ async function startSplitDownload(files) {
   activeDownload = { controller };
   try {
     const parsed = parseHuggingFaceResolveUrl(files[0].url);
-    if (parsed) {
+    if (parsed && !selection) {
       const repo = parsed.repoId.split("/").map(encodeURIComponent).join("/");
       const revision = encodeURIComponent(parsed.revision);
       const detail = await requestHttpsJson(`https://huggingface.co/api/models/${repo}/revision/${revision}?blobs=true`);
       files = applyGgufMetadata(files, parsed.repositoryFilename, detail);
     }
     await downloadGgufParts(LLM_MODELS, files, state, controller.signal, ensureStorageCapacity);
+    if (selection?.hasProjectors && !controller.signal.aborted) {
+      updateLlmModelSettings(files[0].filename, { projector: selection.projector });
+    }
   } catch (err) {
     state.error = controller.signal.aborted ? "Download cancelled" : err.message;
   } finally {
@@ -6191,15 +6213,30 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { ok: true, ...getPersistedLlmModelSettings() });
   }
 
-  if (req.url === "/api/llm/model-settings" && req.method === "POST") {
+  if ((req.url === "/api/llm/model-settings" || req.url === "/api/llm/preview") && req.method === "POST") {
     const body = await readJsonBody(req, res);
     if (!body) return;
-    const filename = path.basename(String(body.model || ""));
-    if (!filename) return json(res, 400, { ok: false, error: "model is required" });
-    const updated = updateLlmModelSettings(filename, {
-      preferredBackend: body.preferredBackend ? String(body.preferredBackend).toLowerCase() : undefined,
-    });
-    return json(res, 200, { ok: true, model: filename, settings: updated });
+    try {
+      const model = textModelForLoad(body.model);
+      const save = req.url === "/api/llm/model-settings";
+      if (save && !body.profile) {
+        const preferredBackend = String(body.preferredBackend || "auto").toLowerCase();
+        const updated = updateLlmModelSettings(model.filename, { preferredBackend });
+        return json(res, 200, { ok: true, model: model.filename, settings: updated });
+      }
+      const { profile, settings, sortedCandidates } = prepareLlm(model, body.globals || {}, body.profile);
+      const backend = sortedCandidates[0];
+      const requested = buildLlmLoadProfiles(settings, backend)[0];
+      const port = llmProc ? PORT_LLM : await findAvailableLlmPort();
+      const { effective } = buildLlmLaunch({ ...settings, __loadProfile: requested }, backend, model, port);
+      if (save) updateLlmModelSettings(model.filename, { profile });
+      return json(res, 200, {
+        ok: true, model: model.filename, profile, effective,
+        supportedArgs: availableTuning(flag => llamaServerSupportsFlag(backend.path, flag)),
+      });
+    } catch (err) {
+      return json(res, jsonErrorStatus(err), { ok: false, error: err.message });
+    }
   }
 
   if (req.url === "/api/llm/conversations" && req.method === "GET") {
@@ -6267,7 +6304,7 @@ const server = http.createServer(async (req, res) => {
       await runExclusiveLlmOperation(() => startLlm(body));
       return json(res, 200, { ok: true, ready: llmReady, port: PORT_LLM, settings: llmSettings });
     } catch (err) {
-      if (err.code === "INVALID_TEXT_MODEL") {
+      if (err.code === "INVALID_TEXT_MODEL" || err.code === "INVALID_LAUNCH") {
         return json(res, 400, { ok: false, error: err.message, code: err.code });
       }
       llmError = err.message || String(err);
@@ -6588,16 +6625,8 @@ async function retryLowerContext() {
   }
   console.log(`  [llm] Retrying with lower context limit: ${nextLimit} (was ${currentCtx})`);
   
-  const originalModel = llmSettings.model;
-  const newSettings = {
-    model: originalModel,
-    threads: llmSettings.threads,
-    contextSize: nextLimit,
-    gpuLayers: llmSettings.gpuLayers,
-    enableThinking: llmSettings.enableThinking,
-  };
-  
-  await runExclusiveLlmOperation(() => startLlm(newSettings));
+  const active = llmSettings;
+  await runExclusiveLlmOperation(() => startLlm(active, nextLimit));
 }
 
 function getMessageText(content) {
@@ -6842,13 +6871,13 @@ function getLlmRuntimeStats() {
 async function benchmarkLlmBackend(model, backend, baseSettings = {}) {
   const prompt = String(baseSettings.prompt || "Reply with one short sentence about local AI performance.");
   const startedAt = Date.now();
+  const info = textModelForLoad(model);
+  const { settings } = prepareLlm(info, baseSettings);
   await startLlmWithBackend({
-    ...baseSettings,
-    model,
-    contextSize: Math.min(2048, Number(baseSettings.contextSize) || 2048),
-    gpuLayers: Number.isFinite(Number(baseSettings.gpuLayers)) ? Number(baseSettings.gpuLayers) : -1,
+    ...settings,
+    contextSize: Math.min(2048, Number(settings.contextSize) || 2048),
     enableThinking: false,
-  }, backend);
+  }, backend, info);
 
   const result = await requestJson(`http://127.0.0.1:${PORT_LLM}/v1/chat/completions`, {
     model: llmSettings.model || "local-model",
@@ -7217,6 +7246,17 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     return json(res, 200, { ok: true, message: "Download started" });
   }
 
+  if (req.url === "/api/llm/download-options" && req.method === "POST") {
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    try {
+      const { catalog } = await getGgufCatalog({ url: body.url, library: body.library });
+      return json(res, 200, { ok: true, ...catalog });
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err.message });
+    }
+  }
+
   if (req.url === "/api/llm/download-model" && req.method === "POST") {
     const body = await readJsonBody(req, res);
     if (!body) return;
@@ -7224,6 +7264,13 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     if (!url) return json(res, 400, { ok: false, error: "URL is required" });
     if (downloadState.active) return json(res, 409, { ok: false, error: "Another model download is already active." });
     try {
+      if (body.selection) {
+        const { catalog, detail } = await getGgufCatalog(body);
+        const { files, projector } = selectedFiles(catalog, detail, body.selection);
+        if (downloadState.active) return json(res, 409, { ok: false, error: "Another model download is already active." });
+        void startGgufDownload(files, { projector, hasProjectors: catalog.projectors.length > 0 });
+        return json(res, 200, { ok: true, filename: files[0].filename, partCount: files.length });
+      }
       const issue = getModelDownloadUrlIssue(url);
       if (issue) return json(res, 400, { ok: false, error: issue });
       const directUrl = url.includes("huggingface.co") ? url.replace("/blob/", "/resolve/") : url;
@@ -7238,7 +7285,7 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
         : files.length > 1 ? null : await resolveHuggingFaceProjector(directUrl, filename);
       if (downloadState.active) return json(res, 409, { ok: false, error: "Another model download is already active." });
       if (files.length > 1) {
-        void startSplitDownload(files);
+        void startGgufDownload(files);
       } else {
         startModelDownload(directUrl, filename, LLM_MODELS, "text");
       }
