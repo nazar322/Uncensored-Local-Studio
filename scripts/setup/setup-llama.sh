@@ -5,12 +5,26 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$(dirname "$SCRIPT_DIR")")"
 APP_DIR="$ROOT_DIR/app"
 TOOLS_DIR="$APP_DIR/tools"
-RELEASE="${LLAMA_RELEASE:-b11418}"
+RELEASE="${LLAMA_RELEASE:-b13415}"
 PLATFORM="$(uname -s)"
 ARCH="$(uname -m)"
 
-if [[ "$PLATFORM" == "Darwin" ]] && [[ "$(sysctl -in hw.optional.arm64 2>/dev/null || true)" == "1" ]]; then
-  ARCH="arm64"
+TARGET="linux"
+if [[ "$PLATFORM" == "Darwin" ]]; then
+  if [[ "$ARCH" == "arm64" || "$(sysctl -in hw.optional.arm64 2>/dev/null || true)" == "1" ]]; then
+    ARCH="arm64"
+  else
+    # Upstream stopped publishing Intel macOS builds (ggml-org/llama.cpp#34402).
+    ARCH="x64"
+    RELEASE="${LLAMA_RELEASE:-b13171}"
+  fi
+  TARGET="mac/$ARCH"
+fi
+
+# A portable install can contain backends for more than one platform.
+if [[ "${1:-}" == "--print-target" ]]; then
+  echo "$RELEASE $TARGET"
+  exit 0
 fi
 
 download_and_extract() {
@@ -79,11 +93,7 @@ has_linux_gpu_vendor() {
 }
 
 if [[ "$PLATFORM" == "Darwin" ]]; then
-  if [[ "$ARCH" == "arm64" ]]; then
-    download_and_extract "llama-$RELEASE-bin-macos-arm64.tar.gz" "$APP_DIR/llm-backend/mac/arm64"
-  else
-    download_and_extract "llama-$RELEASE-bin-macos-x64.tar.gz" "$APP_DIR/llm-backend/mac/x64"
-  fi
+  download_and_extract "llama-$RELEASE-bin-macos-$ARCH.tar.gz" "$APP_DIR/llm-backend/$TARGET"
 elif [[ "$PLATFORM" == "Linux" ]]; then
   if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
     download_and_extract "llama-$RELEASE-bin-ubuntu-vulkan-arm64.tar.gz" "$APP_DIR/llm-backend/linux/vulkan"

@@ -1,6 +1,7 @@
 {
-  "llamaRelease": "b11418",
-  "notes": "Portable llama.cpp backend manifest. Setup scripts may override the release with LLAMA_RELEASE or a script parameter.",
+  "llamaRelease": "b13415",
+  "macX64Release": "b13171",
+  "notes": "Intel Macs use macX64Release because upstream stopped publishing macOS x64 archives. Setup scripts may override the release with LLAMA_RELEASE or a script parameter.",
   "windows": {
     "cuda": "llama-{release}-bin-win-cuda-12.4-x64.zip",
     "vulkan": "llama-{release}-bin-win-vulkan-x64.zip",

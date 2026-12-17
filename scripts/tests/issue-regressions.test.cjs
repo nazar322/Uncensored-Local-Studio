@@ -329,9 +329,18 @@ test("launchers update a stale llama.cpp backend so existing installs get backen
   const ps1 = read("scripts/setup/update-llama.ps1");
   assert.match(ps1, /\.llama-release/);
   assert.match(ps1, /setup-llama\.ps1/);
-  // The release the updater compares against must be the one setup-llama actually installs.
-  assert.match(read("scripts/setup/setup-llama.sh"), /^RELEASE="\$\{LLAMA_RELEASE:-b\d+\}"$/m);
-  assert.match(read("scripts/setup/setup-llama.ps1"), /param\(\[string\]\$Release = "b\d+"\)/);
+  assert.match(sh, /setup-llama\.sh" --print-target/);
+});
+
+test("llama.cpp setup defaults match the manifest, including the last Intel Mac build", () => {
+  const { llamaRelease, macX64Release } = JSON.parse(read("scripts/config/llm-backends.json"));
+  const windows = read("scripts/setup/setup-llama.ps1");
+  const unix = read("scripts/setup/setup-llama.sh");
+  assert.match(llamaRelease, /^b\d+$/);
+  assert.match(macX64Release, /^b\d+$/);
+  assert.equal(windows.match(/param\(\[string\]\$Release = "(b\d+)"\)/)?.[1], llamaRelease);
+  const defaults = [...unix.matchAll(/RELEASE="\$\{LLAMA_RELEASE:-(b\d+)\}"/g)];
+  assert.deepEqual(defaults.map(match => match[1]), [llamaRelease, macX64Release]);
 });
 
 test("chat PDF export derives useful titles and Windows-safe filenames", async () => {
