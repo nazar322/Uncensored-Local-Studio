@@ -5,10 +5,9 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$(dirname "$SCRIPT_DIR")")"
-LLM_ROOT="$ROOT_DIR/app/llm-backend"
-
-REQUIRED="${LLAMA_RELEASE:-$(sed -n 's/^RELEASE="\${LLAMA_RELEASE:-\([^}]*\)}"$/\1/p' "$SCRIPT_DIR/setup-llama.sh" | head -n 1)}"
-[[ -n "$REQUIRED" && -d "$LLM_ROOT" ]] || exit 0
+read -r REQUIRED TARGET < <(bash "$SCRIPT_DIR/setup-llama.sh" --print-target) || exit 0
+LLM_ROOT="$ROOT_DIR/app/llm-backend/$TARGET"
+[[ -n "$REQUIRED" && -n "$TARGET" && -d "$LLM_ROOT" ]] || exit 0
 
 STALE=""
 while IFS= read -r server; do
@@ -18,7 +17,7 @@ while IFS= read -r server; do
     STALE="$dir (${installed:-unknown})"
     break
   fi
-done < <(find "$LLM_ROOT" -mindepth 3 -maxdepth 3 -name llama-server -type f 2>/dev/null)
+done < <(find "$LLM_ROOT" -maxdepth 2 -name llama-server -type f 2>/dev/null)
 
 [[ -n "$STALE" ]] || exit 0
 
