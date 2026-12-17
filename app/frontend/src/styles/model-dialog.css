@@ -1,0 +1,112 @@
+.model-dialog {
+  box-sizing: border-box;
+  width: min(570px, calc(100vw - 28px));
+  max-width: none;
+  max-height: min(850px, calc(100dvh - 40px));
+  padding: 0;
+  margin: auto;
+  border: 1px solid var(--border-color);
+  border-radius: 18px;
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: 0 16px 56px rgb(0 0 0 / 24%);
+  backdrop-filter: blur(24px);
+  font: inherit;
+  font-size: .875rem;
+  line-height: 1.45;
+}
+.model-dialog[open] { display: flex; flex-direction: column; }
+.model-dialog::backdrop { background: rgb(0 0 0 / 46%); }
+.model-dialog header,
+.model-dialog footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 22px;
+}
+.model-dialog header { align-items: flex-start; justify-content: space-between; border-bottom: 1px solid var(--border-color-muted); }
+.model-dialog h2 { margin: 0; font-size: 1.14rem; font-weight: 600; letter-spacing: -.025em; }
+.model-dialog h3 { font-size: inherit; font-weight: 550; margin: 0 0 8px; }
+.model-dialog p { margin: 0; overflow-wrap: anywhere; }
+.model-dialog [role="alert"] { color: var(--md-sys-color-error); font-size: .85rem; }
+.model-dialog .model-hint,
+.model-dialog header p {
+  font-size: .82rem;
+  color: var(--md-sys-color-on-surface-variant);
+  line-height: 1.5;
+}
+.model-dialog header p { margin-top: 3px; }
+.model-dialog footer { flex-wrap: wrap; justify-content: flex-end; border-top: 1px solid var(--border-color-muted); }
+.model-dialog-content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 22px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+.model-dialog-content > * { flex: none; }
+.model-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+.model-dialog label { display: grid; gap: 5px; min-width: 0; font-size: .81rem; font-weight: 500; }
+.model-dialog :is(input, select, textarea) {
+  box-sizing: border-box;
+  font: inherit;
+  font-weight: 400;
+  font-size: .87rem;
+  padding: 8px 10px;
+  border-radius: 9px;
+  min-width: 0;
+  width: 100%;
+  height: 38px;
+  border: 1px solid var(--border-color);
+  color: inherit;
+  background: var(--md-sys-color-surface);
+  text-overflow: ellipsis;
+}
+.model-dialog textarea { height: auto; min-height: 76px; resize: vertical; }
+.model-dialog :focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: 2px; }
+.model-mode, .model-tabs { display: flex; gap: 4px; }
+.model-mode { padding: 4px; background: var(--md-sys-color-surface-variant); border-radius: 12px; }
+.model-mode button, .model-tabs button, .model-dialog-link {
+  border: 0;
+  background: none;
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: pointer;
+  font: inherit;
+  font-size: .83rem;
+  padding: 7px 10px;
+}
+.model-mode button { flex: 1; border-radius: 9px; }
+.model-mode button[aria-pressed=true] {
+  color: var(--md-sys-color-on-surface);
+  font-weight: 550;
+  background: var(--md-sys-color-surface);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 10%);
+}
+.model-tabs { border-bottom: 1px solid var(--border-color-muted); gap: 22px; }
+.model-tabs button { border-bottom: 2px solid transparent; padding: 0 0 9px; }
+.model-tabs button[aria-pressed=true] { border-color: currentColor; color: inherit; font-weight: 550; }
+.model-dialog-link { margin-right: auto; display: inline-flex; align-items: center; gap: 6px; padding-inline: 0; }
+.model-dialog-link:hover { color: inherit; text-decoration: underline; }
+.model-summary, .model-flag-list { display: flex; gap: 6px 14px; flex-wrap: wrap; font-size: .8rem; }
+.model-summary { border-radius: 10px; padding: 11px 14px; background: var(--md-sys-color-primary-container); }
+.model-dialog summary { font-weight: 500; font-size: .85rem; cursor: pointer; }
+.model-dialog summary + p, .model-dialog .model-files + p { margin-top: 7px; }
+.model-dialog pre, .model-dialog code, .model-dialog textarea {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: .8rem;
+}
+.model-dialog pre { overflow-wrap: anywhere; white-space: pre-wrap; background: var(--md-sys-color-surface-variant); padding: 12px; border-radius: 10px; }
+.model-flag-list { margin-top: 8px; gap: 5px; }
+.model-flag-list code { padding: 3px 6px; background: var(--md-sys-color-surface-variant); border-radius: 5px; }
+.model-files { margin: 0; padding: 0; border: 1px solid var(--border-color-muted); border-radius: 12px; max-height: 185px; overflow: auto; }
+.model-file { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 11px 12px; font-size: .81rem; overflow-wrap: anywhere; }
+.model-file + .model-file { border-top: 1px solid var(--border-color-muted); }
+.model-file > :last-child { font-variant-numeric: tabular-nums; color: var(--md-sys-color-on-surface-variant); }
+@media (max-width: 480px) {
+  .model-dialog-content, .model-dialog header, .model-dialog footer { padding: 14px; }
+  .model-fields { grid-template-columns: minmax(0, 1fr); }
+  .model-mode button { padding-inline: 4px; }
+  .model-dialog footer .btn { padding-inline: 11px; }
+}

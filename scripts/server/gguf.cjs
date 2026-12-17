@@ -21,16 +21,21 @@ function ggufParts(name) {
     `${prefix}-${String(i + 1).padStart(5, "0")}-of-${match[2]}${match[3]}`);
 }
 
-function selectGgufFile(siblings = [], tier = "low") {
+function ggufChoices(siblings = []) {
   const names = new Set(siblings.map(item => typeof item === "string" ? item : item?.rfilename));
   const candidates = [];
   for (const name of names) {
-    if (!name || !/\.gguf$/i.test(name) || /(?:^|\/)(?:mmproj|mtp|lora)(?:[-_./]|$)|[-_.]lora\.gguf$/i.test(name)) continue;
+    if (!name || !/\.gguf$/i.test(name) || /mmproj|(?:^|\/)(?:mtp|lora)(?:[-_./]|$)|[-_.](?:lora|mtp)\.gguf$/i.test(name)) continue;
     const split = SPLIT.exec(name);
     if (split && (split[1] !== "00001" || !Number(split[2]) || Number(split[2]) > MAX_PARTS)) continue;
     if (split && !ggufParts(name).every(part => names.has(part))) continue;
     candidates.push({ name, base: name.replace(SPLIT, ".gguf").toLowerCase() });
   }
+  return candidates;
+}
+
+function selectGgufFile(siblings = [], tier = "low") {
+  const candidates = ggufChoices(siblings);
   const preferences = tier === "high"
     ? ["q6_k", "q5_k_m", "q4_k_m", "q8_0"]
     : ["q4_k_m", "q4_k_s", "q4_0", "q3_k_m", "iq4_xs"];
@@ -112,7 +117,7 @@ function listGgufModels(dir, names) {
 function ggufLoadOptions(architecture, settings, supports) {
   const { mmap, mlock, gpuLayers } = settings;
   const loadMode = supports("--load-mode");
-  const engramOnDemand = architecture === "qwen4exp" && mmap && loadMode && supports("--lazy-mode");
+  const engramOnDemand = architecture === "qwen4exp" && settings.lazyMode !== "off" && mmap && loadMode && supports("--lazy-mode");
   const args = [];
   if (engramOnDemand) {
     args.push("--load-mode", "mmap", "--lazy-mode", "on");
@@ -125,6 +130,7 @@ function ggufLoadOptions(architecture, settings, supports) {
     }
   } else if (loadMode) {
     args.push("--load-mode", mmap ? (mlock ? "mmap+mlock" : "mmap") : (mlock ? "mlock" : "none"));
+    if (architecture === "qwen4exp" && supports("--lazy-mode")) args.push("--lazy-mode", "off");
   } else {
     if (mlock) args.push("--mlock");
     if (mmap) args.push("--mmap");
@@ -133,6 +139,6 @@ function ggufLoadOptions(architecture, settings, supports) {
 }
 
 module.exports = {
-  ggufParts, selectGgufFile, ggufSize, hasGgufHeader, inspectGguf,
+  ggufParts, ggufChoices, selectGgufFile, ggufSize, hasGgufHeader, inspectGguf,
   requireGguf, listGgufModels, ggufLoadOptions,
 };

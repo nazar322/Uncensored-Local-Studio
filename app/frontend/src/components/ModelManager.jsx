@@ -1,6 +1,8 @@
 import React, { memo, useState, useEffect, useCallback } from "react";
-import { FolderOpen, DownloadCloud, Loader2, Trash2, Square, AlertTriangle, Search, X, Link, Link2, HardDrive, Copy, Plus, MoreHorizontal, ExternalLink, Check } from "lucide-react";
+import { FolderOpen, DownloadCloud, Loader2, Trash2, Square, AlertTriangle, Search, X, Link, Link2, HardDrive, Copy, Plus, MoreHorizontal, ExternalLink, Check, SlidersHorizontal } from "lucide-react";
 import "../styles/models.css";
+import ModelProperties from "./ModelProperties";
+import DownloadOptions from "./DownloadOptions";
 import { 
   listLocalModels, 
   startServer, 
@@ -435,6 +437,8 @@ function ModelManager({
   const [linkError, setLinkError] = useState("");
   const [isPicking, setIsPicking] = useState(false);
   const [rowMenu, setRowMenu] = useState(null);
+  const [propertyModel, setPropertyModel] = useState(null);
+  const [downloadSource, setDownloadSource] = useState(null);
   const pendingCompanionDownloadRef = React.useRef(null);
   const downloadTimerRef = React.useRef(null);
   useEffect(() => () => clearInterval(downloadTimerRef.current), []);
@@ -770,7 +774,7 @@ function ModelManager({
         if (status.active) {
           setDownloadProgress(status.progress === -1 ? 0 : status.progress);
           setDownloadSpeed([
-            status.partCount > 1 && `Part ${status.part} of ${status.partCount}`,
+            status.partCount > 1 && `File ${status.part} of ${status.partCount}`,
             status.totalBytes > 0 && `${formatBytes(status.downloadedBytes)} / ${formatBytes(status.totalBytes)}`,
             status.speed,
             status.eta > 0 && `ETA ${status.eta}s`,
@@ -815,6 +819,10 @@ function ModelManager({
     try {
       const parsed = new URL(downloadUrl.trim());
       const name = parsed.pathname.split("/").pop() || modelName;
+      if (activeModelType === "text" && /^(www\.)?huggingface\.co$/i.test(parsed.hostname) && !/mmproj.*\.gguf$/i.test(name)) {
+        setDownloadSource({ url: parsed.href, library: false });
+        return;
+      }
       modelName = activeModelType === "text" ? decodeURIComponent(name) : name;
     } catch (_) {
       showAlert({ title: "Invalid URL", message: "Please provide a valid HTTP/HTTPS link.", danger: true });
@@ -827,6 +835,14 @@ function ModelManager({
 
   const handleLibraryDownload = async (model) => {
     if (downloadingModelId) return;
+
+    if (activeModelType === "text") {
+      setDownloadSource({
+        name: model.name, url: model.url, library: !!model.repositoryFilename,
+        projectorId: model.projectorUrl?.split("/resolve/").pop()?.split("/").slice(1).map(decodeURIComponent).join("/"),
+      });
+      return;
+    }
 
     if (activeModelType === "speech") {
       const confirmed = await showConfirm({
@@ -868,37 +884,12 @@ function ModelManager({
       return;
     }
 
-    const hasMainModel = modelNames.includes(model.filename);
-    const hasProjector = !model.projectorFilename || allModelNames.includes(model.projectorFilename);
-    if (hasMainModel && model.projectorUrl && model.projectorFilename && !hasProjector) {
-      const confirmed = await showConfirm({
-        title: "Download Vision Projector?",
-        message: `"${model.name}" is downloaded, but image input needs the matching projector file (${model.projectorFilename}). Download it now?`,
-        confirmLabel: "Download Projector",
-      });
-      if (confirmed) {
-        await downloadByUrl(model.projectorUrl, model.projectorFilename, null, { skipExistingConfirm: true });
-      }
-      return;
-    }
-
-    const partLabel = model.partCount > 1 ? ` (${model.partCount} parts)` : "";
     const confirmed = await showConfirm({
       title: "Download Model?",
-      message: model.projectorUrl
-        ? `Download "${model.name}"${partLabel} (~${model.approxSize}) and its required vision projector?`
-        : `Download "${model.name}"${partLabel} (~${model.approxSize})?`,
+      message: `Download "${model.name}" (~${model.approxSize})?`,
       confirmLabel: "Download",
     });
-    if (confirmed) {
-      await downloadByUrl(
-        model.url,
-        model.filename,
-        model.projectorUrl && model.projectorFilename
-          ? { url: model.projectorUrl, filename: model.projectorFilename }
-          : null
-      );
-    }
+    if (confirmed) await downloadByUrl(model.url, model.filename);
   };
 
   const handleCancelDownload = async () => {
@@ -1003,15 +994,7 @@ function ModelManager({
       device: "",
     });
     try {
-      const cores = textSettings?.threads || specs?.cpu_cores_physical || 4;
-      const context = textSettings?.contextSize ?? 0;
-      await startLlm(modelId, {
-        threads: cores,
-        contextSize: context,
-        gpuLayers: textSettings?.gpuLayers ?? -1,
-        mmap: textSettings?.mmap,
-        preferredBackend: textSettings?.preferredBackend
-      });
+      await startLlm(modelId, textSettings);
       setActiveLlmModel(modelId);
       setLlmRunning(true);
     } catch (err) {
@@ -1818,8 +1801,8 @@ function ModelManager({
                       <input
                         type="url"
                         inputMode="url"
-                        placeholder="Paste a Hugging Face file URL"
-                        aria-label="Model file URL"
+                        placeholder={activeModelType === "text" ? "Paste a Hugging Face repository or GGUF link" : "Paste a Hugging Face file URL"}
+                        aria-label={activeModelType === "text" ? "Hugging Face repository or GGUF URL" : "Model file URL"}
                         value={downloadUrl}
                         onChange={(e) => setDownloadUrl(e.target.value)}
                         disabled={isUrlDownloading}
@@ -1827,11 +1810,11 @@ function ModelManager({
                     </div>
                     <button type="submit" className="btn" disabled={isUrlDownloading || !downloadUrl.trim()}>
                       <DownloadCloud size={14} aria-hidden="true" />
-                      <span>Download</span>
+                      <span>{activeModelType === "text" && /^https:\/\/(?:www\.)?huggingface\.co\//i.test(downloadUrl.trim()) && !/mmproj.*\.gguf/i.test(downloadUrl) ? "Choose files" : "Download"}</span>
                     </button>
                   </form>
                   <p className="field-hint models-add-hint">{activeModelType === "text"
-                    ? "For a split GGUF, paste a link to any numbered part. The app downloads the full set and reuses completed parts on retry."
+                    ? "Choose a quantization before downloading. A link to any numbered GGUF part selects its full set."
                     : `Works with ${fileTypesLabel} files. It is saved to the app's models folder.`}</p>
                 </>
               )}
@@ -1975,6 +1958,8 @@ function ModelManager({
                 const meta = [
                   model.missing ? "Incomplete" : sizeLabel,
                   model.partCount > 1 && `${model.partCount} parts`,
+                  activeModelType === "text" && model.profileMode === "custom" && "Custom profile",
+                  activeModelType === "text" && model.profileMode === "auto" && "Automatic profile",
                   ...info.details,
                   model.linkedFrom ? `Linked from ${shortPath(model.linkedFrom)}` : null,
                   localDetailLabel(model),
@@ -2052,6 +2037,14 @@ function ModelManager({
                           {menuOpen && (
                             <div className="popover models-row-popover" role="menu">
                               <div className="models-row-popover-file" title={model.linkedFrom || filename}>{model.linkedFrom || filename}</div>
+                              {activeModelType === "text" && (
+                                <button type="button" role="menuitem" className="models-row-popover-item"
+                                  disabled={isBusy || model.missing || downloadingModelId === filename}
+                                  onClick={() => { setRowMenu(null); setPropertyModel(model); }}>
+                                  <SlidersHorizontal size={15} aria-hidden="true" />
+                                  <span>Model properties</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 role="menuitem"
@@ -2204,7 +2197,12 @@ function ModelManager({
                               <ExternalLink size={15} aria-hidden="true" />
                             </a>
                           )}
-                          {installed ? (
+                          {installed && activeModelType === "text" ? (
+                            <button type="button" className="btn models-card-btn" disabled={!!downloadingModelId}
+                              onClick={() => handleLibraryDownload(model)} title="Choose another quantization or component">
+                              <Check size={14} /> Options
+                            </button>
+                          ) : installed ? (
                             <span className="models-card-done">
                               <Check size={14} aria-hidden="true" />
                               <span>Downloaded</span>
@@ -2259,6 +2257,18 @@ function ModelManager({
         </div>
       </div>
 
+      {propertyModel && <ModelProperties model={propertyModel} globals={textSettings}
+        onClose={() => setPropertyModel(null)} onSaved={load => {
+          setPropertyModel(null);
+          fetchModels();
+          if (load) handleLoadModel(propertyModel.filename);
+        }} />}
+      {downloadSource && <DownloadOptions source={downloadSource}
+        onClose={() => setDownloadSource(null)} onStarted={filename => {
+          setDownloadSource(null);
+          setDownloadUrl("");
+          startProgressPolling(filename);
+        }} />}
       {pendingLoadModel && (
         <div className="models-dialog-backdrop">
           <div className="models-dialog" role="dialog" aria-modal="true" aria-labelledby="models-pending-title">

@@ -154,9 +154,25 @@ Known-good image models available from the Model Manager:
 
 Keep all parts of one quantization together, with their original names such as `model-00001-of-00002.gguf` and `model-00002-of-00002.gguf`. ULS lists the set once and opens the first part with llama.cpp. Missing parts block loading.
 
-In **Models → Text → Add model**, paste a Hugging Face file link to any part to download the set. Retrying reuses completed parts after checking their sizes and SHA-256 hashes when available. To use local files, link any part in place or select every part when importing a copy.
+In **Models → Text → Add model**, paste a public Hugging Face repository or GGUF file link. Links to a numbered part preselect its full set. You can also open the download options on a library card. Choose a quantization, review its required files and available disk space, and select an optional vision projector for image input. **Text only** skips the projector. These choices apply to the next model load.
+
+Each selection pins one repository revision. Retrying reuses completed parts after checking their sizes and SHA-256 hashes when available. To use local files, link any part in place or select every part when importing a copy.
 
 For Qwen4 models with the `qwen4exp` architecture, keep memory mapping enabled and store the GGUF files on a local SSD. With llama.cpp b13415, ULS enables on-demand reads of the Engram embedding table from the GGUF files. The rest of the model still needs RAM and GPU memory. Leave GPU layers on Auto to let llama.cpp fit the model to available VRAM.
+
+#### Per-model launch settings
+
+Open **Models → Text → ⋯ → Model properties** beside an installed model. Chat and Models use the same profile, saved locally in `app/config/llm-model-settings.json`. Split models share a single profile identified by their first file.
+
+| Mode | How launch settings are chosen |
+| :--- | :--- |
+| Global settings | Follows **Settings → Text generation**. This is the default for existing models. |
+| Automatic | Uses hardware-based defaults, automatic GPU fitting and automatic context selection. |
+| Custom | Overrides selected values for this model. Blank fields inherit global values. |
+
+Under **Custom → Advanced**, check **Supported arguments** for the installed backend. For example, `--fit-target 1024` reserves a target of 1024 MiB of free GPU memory when fitting. Separate flags with spaces or new lines. ULS validates supported tuning flags and their values. It manages paths, networking, and the settings that have dedicated controls.
+
+**Preview launch command** shows the first planned launch. A busy port or backend fallback can change the command. Open properties while the model is loaded to see the actual command. **Save** applies changes at the next launch. **Save & load** starts the model immediately. **Reset** returns to global settings, and **Restore last working settings** retrieves a snapshot after a successful launch. Save to keep either change.
 
 > [!NOTE]
 > Linux release binaries are built for Ubuntu 24.04-era systems and require `glibc 2.38+` plus `GLIBCXX_3.4.32+`. On older Ubuntu/Debian VMs, a model such as CyberRealistic may be valid but the backend can still fail before loading it. Upgrade the VM OS or build the backend from source.

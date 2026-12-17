@@ -352,25 +352,6 @@ function TextChat({
     loadingModelRef.current = loadingModel;
   }, [loadingModel]);
 
-
-  const buildTextStartOptions = (settings) => ({
-    threads: settings?.threads || specs?.cpu_cores_physical || 4,
-    contextSize: settings?.contextSize ?? 0,
-    gpuLayers: settings?.gpuLayers ?? -1,
-    enableThinking: settings?.enableThinking === true,
-    flashAttn: settings?.flashAttn,
-    cacheTypeK: settings?.cacheTypeK,
-    cacheTypeV: settings?.cacheTypeV,
-    mlock: settings?.mlock,
-    mmap: settings?.mmap,
-    cachePrompt: settings?.cachePrompt,
-    defragThold: settings?.defragThold,
-    batchSize: settings?.batchSize,
-    ubatchSize: settings?.ubatchSize,
-    performanceProfile: settings?.performanceProfile,
-    preferredBackend: settings?.preferredBackend,
-  });
-
   const handleThinkingToggle = async () => {
     const enabled = !deepThinkEnabled;
     const nextSettings = { ...textSettings, enableThinking: enabled };
@@ -390,9 +371,8 @@ function TextChat({
 
     setIsBusy(true);
     try {
+      const result = await startLlm(status.settings.model, nextSettings);
       setTextSettings(nextSettings);
-      await stopLlm();
-      const result = await startLlm(status.settings.model, buildTextStartOptions(nextSettings));
       setStatus({ ...status, ...result, ready: true, running: true, settings: result.settings });
     } catch (err) {
       showAlert({ title: "Text Model Reload Failed", message: err.message || String(err), danger: true });
@@ -557,23 +537,7 @@ function TextChat({
         if (setServerRunning) setServerRunning(false);
       }
 
-      const result = await startLlm(filename, {
-        threads: textSettings?.threads || specs?.cpu_cores_physical || 4,
-        contextSize: textSettings?.contextSize ?? 0,
-        gpuLayers: textSettings?.gpuLayers ?? -1,
-        enableThinking: textSettings?.enableThinking === true,
-        flashAttn: textSettings?.flashAttn,
-        cacheTypeK: textSettings?.cacheTypeK,
-        cacheTypeV: textSettings?.cacheTypeV,
-        mlock: textSettings?.mlock,
-        mmap: textSettings?.mmap,
-        cachePrompt: textSettings?.cachePrompt,
-        defragThold: textSettings?.defragThold,
-        batchSize: textSettings?.batchSize,
-        ubatchSize: textSettings?.ubatchSize,
-        performanceProfile: textSettings?.performanceProfile,
-        preferredBackend: textSettings?.preferredBackend,
-      });
+      const result = await startLlm(filename, textSettings);
       setStatus({ ...status, ...result, ready: true, running: true, settings: result.settings });
       setMessages([]);
       setTokenUsage({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
