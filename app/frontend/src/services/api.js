@@ -46,6 +46,12 @@ export function formatBytes(bytes) {
   return `${(value / (1024 ** idx)).toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
+// The server uses the first part's filename as the stable ID for the whole set.
+export function modelDisplayName(filename) {
+  return String(filename || "").split(/[\\/]/).pop()
+    .replace(/(?:-\d{5}-of-\d{5})?\.gguf$|\.(safetensors|ckpt|bin|json|onnx|pt|pth)$/i, "");
+}
+
 export function normalizeModel(model) {
   if (typeof model === "string") {
     return { filename: model, sizeBytes: 0, size: "Unknown" };
@@ -59,6 +65,8 @@ export function normalizeModel(model) {
     backendType: model?.backendType || "",
     resolution: model?.resolution || "",
     isProjector: Boolean(model?.isProjector),
+    partCount: model?.partCount || 1,
+    missingParts: model?.missingParts || [],
     // Set by the local server: where a linked-in-place file lives, whether it went missing,
     // and what the file's header says it is ("image" | "text" | "speech")
     linkedFrom: model?.linkedFrom || "",
@@ -644,11 +652,11 @@ export async function importLlmModel(file, onProgress, signal) {
   return await uploadModelFileToEndpoint(file, "/api/llm/import-model", onProgress, signal);
 }
 
-export async function deleteLlmModel(filename) {
+export async function deleteLlmModel(filename, allParts = false) {
   const res = await fetch("/api/llm/delete-model", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ filename }),
+    body: JSON.stringify({ filename, allParts }),
   });
   return await readJsonResponse(res, "The local server returned an invalid text model delete response.");
 }

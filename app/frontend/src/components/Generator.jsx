@@ -39,6 +39,7 @@ import {
   chatWithLlm,
   stopLlm,
   listLocalModels,
+  modelDisplayName,
   normalizeModel
 } from "../services/api";
 import "../styles/images.css";
@@ -66,9 +67,6 @@ const SIZE_GROUPS = [
 ];
 
 const SAMPLERS = ["euler_a", "euler", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2", "ipndm", "ipndm_v", "lcm"];
-
-const modelDisplayName = (model) =>
-  model ? model.split(/[\\/]/).pop().replace(/\.(safetensors|gguf|ckpt|bin)$/i, "") : "";
 
 const sizeLabel = (width, height) => {
   for (const group of SIZE_GROUPS) {
@@ -149,7 +147,7 @@ function Generator({
       let targetModel = status.settings?.model;
       
       if (!status.ready) {
-        const models = await listLlmModels();
+        const models = (await listLlmModels()).filter(model => !model.isProjector && !model.missing);
         if (models.length === 0) {
           showAlert({
             title: "No Text Models",

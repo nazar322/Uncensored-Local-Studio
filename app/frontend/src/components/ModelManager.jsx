@@ -15,6 +15,7 @@ import {
   pingServer, 
   formatBytes, 
   normalizeModel,
+  modelDisplayName,
   listLlmModels,
   startLlm,
   stopLlm,
@@ -69,7 +70,7 @@ const MODEL_DETAIL_WORDS = {
 };
 
 function describeModelFile(filename, fallbackName) {
-  const base = String(filename || "").replace(/\.(safetensors|ckpt|gguf|bin|json|onnx|pt|pth)$/i, "");
+  const base = modelDisplayName(filename);
   const details = [];
   let rest = base;
   // "mmproj-..." files are the vision add-on that lets a text model read images
@@ -435,6 +436,8 @@ function ModelManager({
   const [isPicking, setIsPicking] = useState(false);
   const [rowMenu, setRowMenu] = useState(null);
   const pendingCompanionDownloadRef = React.useRef(null);
+  const downloadTimerRef = React.useRef(null);
+  useEffect(() => () => clearInterval(downloadTimerRef.current), []);
 
   const cancelLoadRef = React.useRef(false);
   
@@ -456,7 +459,7 @@ function ModelManager({
   const allModelNames = activeModelType === "speech" || activeModelType === "tts"
     ? displayedLocalModels.map((model) => model.filename)
     : normalizedLocalModels.map((model) => model.filename);
-  const modelNames = displayedLocalModels.map((model) => model.filename);
+  const modelNames = displayedLocalModels.filter(model => !model.missing).map(model => model.filename);
   const isBusy = loadingModelId !== null || isUnloading;
   
   const openvinoSupported = Boolean(backendOptions?.openvinoNpu?.supported);
@@ -655,6 +658,7 @@ function ModelManager({
           backendBinary: sdStatus.settings?.backendBinary || sdStatus.loading?.backendBinary || "",
           backendDevice: sdStatus.settings?.backendDevice || sdStatus.loading?.device || "",
           llmBackendMode: llmStatus.settings?.backendMode || llmStatus.settings?.backendBinary || "",
+          engramOnDemand: llmStatus.settings?.engramOnDemand,
           speechBackendMode: speechStatus.settings?.backendMode || speechStatus.backendMode || "",
           ttsBackendMode: ttsStatus.settings?.backendMode || ttsStatus.backendMode || "",
         });
@@ -705,7 +709,8 @@ function ModelManager({
   const downloadByUrl = async (url, expectedFilename, companion = null, options = {}) => {
     if (downloadingModelId) return;
 
-    if (!options.skipExistingConfirm && allModelNames.includes(expectedFilename)) {
+    const splitText = activeModelType === "text" && /-\d{5}-of-\d{5}\.gguf$/i.test(expectedFilename);
+    if (!splitText && !options.skipExistingConfirm && allModelNames.includes(expectedFilename)) {
       if (!(await showConfirm({
         title: "Overwrite Model?",
         message: `"${expectedFilename}" is already downloaded. Do you want to download and overwrite it?`,
@@ -741,7 +746,7 @@ function ModelManager({
             filename: res.projectorFilename,
           };
         }
-        startProgressPolling(expectedFilename);
+        startProgressPolling(res.filename || expectedFilename);
       } else {
         pendingCompanionDownloadRef.current = null;
         showAlert({ title: "Download Failed", message: res.error || "Unknown error", danger: true });
@@ -753,23 +758,34 @@ function ModelManager({
   };
 
   const startProgressPolling = (modelId) => {
+    clearInterval(downloadTimerRef.current);
     setDownloadingModelId(modelId);
+    setDownloadProgress(0);
+    setDownloadSpeed("");
     
     const interval = setInterval(async () => {
       try {
         const status = await getDownloadProgress();
+        if (downloadTimerRef.current !== interval) return;
         if (status.active) {
           setDownloadProgress(status.progress === -1 ? 0 : status.progress);
-          setDownloadSpeed(`${status.speed} • ETA ${status.eta}s`);
+          setDownloadSpeed([
+            status.partCount > 1 && `Part ${status.part} of ${status.partCount}`,
+            status.totalBytes > 0 && `${formatBytes(status.downloadedBytes)} / ${formatBytes(status.totalBytes)}`,
+            status.speed,
+            status.eta > 0 && `ETA ${status.eta}s`,
+          ].filter(Boolean).join(" · "));
         } else {
           clearInterval(interval);
+          downloadTimerRef.current = null;
           setDownloadingModelId(null);
+          fetchModels();
           if (status.error) {
+            pendingCompanionDownloadRef.current = null;
             if (!String(status.error).toLowerCase().includes("cancelled")) {
               showAlert({ title: "Download Failed", message: status.error, danger: true });
             }
           } else {
-            fetchModels();
             const companion = pendingCompanionDownloadRef.current;
             pendingCompanionDownloadRef.current = null;
             if (companion?.url && companion?.filename && !allModelNames.includes(companion.filename)) {
@@ -788,6 +804,7 @@ function ModelManager({
         console.error("Polling error:", e);
       }
     }, 1000);
+    downloadTimerRef.current = interval;
   };
 
   const handleUrlDownloadSubmit = async (e) => {
@@ -797,7 +814,8 @@ function ModelManager({
     let modelName = activeModelType === "image" ? "model.safetensors" : activeModelType === "text" ? "model.gguf" : activeModelType === "speech" ? "model.bin" : "model.json";
     try {
       const parsed = new URL(downloadUrl.trim());
-      modelName = parsed.pathname.split("/").pop() || modelName;
+      const name = parsed.pathname.split("/").pop() || modelName;
+      modelName = activeModelType === "text" ? decodeURIComponent(name) : name;
     } catch (_) {
       showAlert({ title: "Invalid URL", message: "Please provide a valid HTTP/HTTPS link.", danger: true });
       return;
@@ -864,11 +882,12 @@ function ModelManager({
       return;
     }
 
+    const partLabel = model.partCount > 1 ? ` (${model.partCount} parts)` : "";
     const confirmed = await showConfirm({
       title: "Download Model?",
       message: model.projectorUrl
-        ? `Download "${model.name}" (~${model.approxSize}) and its required vision projector?`
-        : `Download "${model.name}" (~${model.approxSize})?`,
+        ? `Download "${model.name}"${partLabel} (~${model.approxSize}) and its required vision projector?`
+        : `Download "${model.name}"${partLabel} (~${model.approxSize})?`,
       confirmLabel: "Download",
     });
     if (confirmed) {
@@ -885,6 +904,7 @@ function ModelManager({
   const handleCancelDownload = async () => {
     try {
       await cancelModelDownload();
+      pendingCompanionDownloadRef.current = null;
       setDownloadingModelId(null);
       setDownloadProgress(0);
       setDownloadSpeed("");
@@ -988,7 +1008,8 @@ function ModelManager({
       await startLlm(modelId, {
         threads: cores,
         contextSize: context,
-        gpuLayers: -1,
+        gpuLayers: textSettings?.gpuLayers ?? -1,
+        mmap: textSettings?.mmap,
         preferredBackend: textSettings?.preferredBackend
       });
       setActiveLlmModel(modelId);
@@ -1315,10 +1336,13 @@ function ModelManager({
   };
 
   const handleDeleteModel = async (filename) => {
+    const model = getLocalModelInfo(filename);
+    const split = activeModelType === "text" && model?.partCount > 1;
+    const target = split ? `all local parts of "${model.name}" (${model.partCount} parts in the set)` : `"${filename}"`;
     if (await showConfirm({
-      title: "Delete Model?",
-      message: `Delete "${filename}" from your drive?`,
-      confirmLabel: "Delete",
+      title: model?.linkedFrom ? "Remove linked model?" : "Delete Model?",
+      message: model?.linkedFrom ? `Remove ${target} from the app? The original files will stay in place.` : `Delete ${target} from your drive?`,
+      confirmLabel: model?.linkedFrom ? "Remove" : "Delete",
       danger: true,
     })) {
       try {
@@ -1328,7 +1352,7 @@ function ModelManager({
             await handleUnloadModel();
           }
         } else if (activeModelType === "text") {
-          await deleteLlmModel(filename);
+          await deleteLlmModel(filename, split);
           if (activeLlmModel === filename) {
             await handleUnloadModel();
           }
@@ -1374,15 +1398,22 @@ function ModelManager({
           });
         }, controller.signal);
       } else if (activeModelType === "text") {
-        await importLlmModel(sourcePath, (progressData) => {
-          setImportProgress(Math.round(progressData.progress));
-          setImportInfo({
-            filename: progressData.filename,
-            speed: progressData.speed_mb_s.toFixed(1),
-            eta: Math.round(progressData.eta_secs),
-            status: progressData.status
-          });
-        }, controller.signal);
+        const total = sourcePath.reduce((sum, file) => sum + file.size, 0);
+        let completed = 0;
+        for (const file of sourcePath) {
+          controller.signal.throwIfAborted();
+          await importLlmModel(file, (data) => {
+            const copied = completed + file.size * data.progress / 100;
+            setImportProgress(Math.round(100 * copied / Math.max(1, total)));
+            setImportInfo({
+              filename: file.name,
+              speed: data.speed_mb_s.toFixed(1),
+              eta: data.speed_mb_s ? Math.round((total - copied) / (data.speed_mb_s * 1024 ** 2)) : 0,
+              status: data.status,
+            });
+          }, controller.signal);
+          completed += file.size;
+        }
       } else if (activeModelType === "speech") {
         await importSpeechModel(sourcePath, (progressData) => {
           setImportProgress(Math.round(progressData.progress));
@@ -1408,6 +1439,7 @@ function ModelManager({
       await fetchModels();
     } catch (err) {
       console.error("Import failed:", err);
+      if (activeModelType === "text") await fetchModels();
       if (err.name !== "AbortError") {
         showAlert({ title: "Import Failed", message: err.message || String(err), danger: true });
       }
@@ -1424,9 +1456,9 @@ function ModelManager({
   };
 
   const handleImportFile = (e) => {
-    const file = e.target.files[0];
-    if (file) {
-      executeImport(file, file.name);
+    const files = Array.from(e.target.files);
+    if (files.length) {
+      executeImport(activeModelType === "text" ? files : files[0], files[0].name);
     }
     e.target.value = "";
   };
@@ -1475,7 +1507,9 @@ function ModelManager({
       await fetchModels();
       showAlert?.({
         title: placedElsewhere ? `Added as ${kindLabel(result.kind).toLowerCase()} model` : "Model added",
-        message: `${placedElsewhere ? `This file is ${/^[aeiou]/i.test(result.kind) ? "an" : "a"} ${result.kind} model${result.detail ? ` (${result.detail})` : ""}, so it was added to ${kindLabel(result.kind)} models. ` : ""}It stays at ${result.linkedFrom} and uses no extra space. Don't move or delete that file.`,
+        message: result.partCount > 1
+          ? `Linked all ${result.partCount} parts. Keep them together in their original folder.`
+          : `${placedElsewhere ? `This file is ${/^[aeiou]/i.test(result.kind) ? "an" : "a"} ${result.kind} model${result.detail ? ` (${result.detail})` : ""}, so it was added to ${kindLabel(result.kind)} models. ` : ""}It stays at ${result.linkedFrom} and uses no extra space. Don't move or delete that file.`,
       });
     } catch (err) {
       setLinkError(err.message || String(err));
@@ -1607,7 +1641,7 @@ function ModelManager({
           valueText: modelLoadProgress.total > 0
             ? `${modelLoadProgress.current} / ${modelLoadProgress.total} tensors`
             : `${Math.round(modelLoadProgress.progress)}%`,
-          ariaLabel: `Loading ${modelLoadProgress.model}`,
+          ariaLabel: `Loading ${modelDisplayName(modelLoadProgress.model)}`,
           detail: (modelLoadProgress.backendMode || modelLoadProgress.device)
             ? `Starting ${modelLoadProgress.backendMode || "backend"}${modelLoadProgress.device ? ` · ${modelLoadProgress.device}` : ""}`
             : null,
@@ -1633,7 +1667,7 @@ function ModelManager({
   const renderDownloadProgress = (name) => (
     <div className="models-inline-panel">
       {renderProgress({
-        label: name ? `Downloading ${name}` : "Downloading",
+        label: name ? `Downloading ${modelDisplayName(name)}` : "Downloading",
         value: downloadProgress,
         valueText: downloadProgress > 0 ? `${downloadProgress}%` : "Preparing",
         detail: downloadSpeed || null,
@@ -1796,7 +1830,9 @@ function ModelManager({
                       <span>Download</span>
                     </button>
                   </form>
-                  <p className="field-hint models-add-hint">Works with {fileTypesLabel} files. It is saved to the app's models folder.</p>
+                  <p className="field-hint models-add-hint">{activeModelType === "text"
+                    ? "For a split GGUF, paste a link to any numbered part. The app downloads the full set and reuses completed parts on retry."
+                    : `Works with ${fileTypesLabel} files. It is saved to the app's models folder.`}</p>
                 </>
               )}
 
@@ -1834,6 +1870,8 @@ function ModelManager({
                     <p className="field-hint models-add-hint">
                       {isPicking
                         ? "Choose the file in the window that opened. It may be behind this one."
+                        : activeModelType === "text"
+                        ? "Choose any part of a split GGUF to link the whole set. Keep all parts together in their original folder."
                         : isMacClient
                         ? "It stays where it is, so don't move or delete it. Tip: in Finder, Option-Command-C copies a file's path."
                         : "It stays where it is, so don't move or delete it. Tip: Shift-right-click a file and choose Copy as path."}
@@ -1848,6 +1886,7 @@ function ModelManager({
                     <input
                       ref={fileInputRef}
                       type="file"
+                      multiple={activeModelType === "text"}
                       className="models-file-input"
                       accept={importAccept}
                       onChange={handleImportFile}
@@ -1862,10 +1901,12 @@ function ModelManager({
                       disabled={importProgress !== null}
                     >
                       <FolderOpen size={14} aria-hidden="true" />
-                      <span>Choose file…</span>
+                      <span>{activeModelType === "text" ? "Choose files…" : "Choose file…"}</span>
                     </button>
                     <span className="models-import-note">
-                      A {fileTypesLabel} file is copied into the app, so it keeps working if the original moves. The copy uses disk space.
+                      {activeModelType === "text"
+                        ? "Select a GGUF file or all numbered parts together. The app copies them into its models folder."
+                        : `A ${fileTypesLabel} file is copied into the app, so it keeps working if the original moves. The copy uses disk space.`}
                     </span>
                   </div>
                 </>
@@ -1932,11 +1973,13 @@ function ModelManager({
                 const sizeLabel = /^\s*~?\d/.test(String(rawSize || "")) ? rawSize : null;
                 const info = describeModelFile(filename, model.name);
                 const meta = [
-                  model.missing ? "File not found" : sizeLabel,
+                  model.missing ? "Incomplete" : sizeLabel,
+                  model.partCount > 1 && `${model.partCount} parts`,
                   ...info.details,
                   model.linkedFrom ? `Linked from ${shortPath(model.linkedFrom)}` : null,
                   localDetailLabel(model),
                   isActive && activeBackendLabel ? `Running on ${activeBackendLabel}` : null,
+                  isActive && activeModelType === "text" && backendInfo.engramOnDemand && "Engram on demand",
                 ].filter(Boolean).join(" · ");
                 const menuOpen = rowMenu === filename;
                 // A file whose header says it belongs under another type (a text GGUF on the Image tab)
@@ -1955,6 +1998,12 @@ function ModelManager({
                           {isActive && <span className="models-loaded-tag">Loaded</span>}
                         </div>
                         {meta && <div className="row-item-meta models-meta">{meta}</div>}
+                        {model.partCount > 1 && model.missing && (
+                          <div className="models-misplaced" role="note">
+                            <AlertTriangle size={13} aria-hidden="true" />
+                            <span>Missing or unreadable parts ({model.missingParts.join(", ")}). Add them to the same folder or retry the download.</span>
+                          </div>
+                        )}
                         {belongsIn && (
                           <div className="models-misplaced" role="note">
                             <AlertTriangle size={13} aria-hidden="true" />
@@ -1982,7 +2031,7 @@ function ModelManager({
                             type="button"
                             className="btn"
                             onClick={() => handleLoadModel(filename)}
-                            disabled={isBusy}
+                            disabled={isBusy || model.missing || downloadingModelId === filename}
                             aria-label={`Load ${info.title}`}
                           >
                             {isLoadingThis && <Loader2 size={14} className="models-spin" aria-hidden="true" />}
@@ -2011,7 +2060,7 @@ function ModelManager({
                                   setRowMenu(null);
                                   handleDeleteModel(filename);
                                 }}
-                                disabled={isBusy || isActive}
+                                disabled={isBusy || isActive || downloadingModelId === filename}
                                 title={isActive ? "Unload it first" : undefined}
                               >
                                 <Trash2 size={15} aria-hidden="true" />
@@ -2117,6 +2166,8 @@ function ModelManager({
                     : null;
                   const meta = [
                     sizeLabel,
+                    model.partCount > 1 && `${model.partCount} parts`,
+                    model.partCount > 1 && describeModelFile(model.repositoryFilename || model.filename).details[0],
                     model.resolution && model.resolution !== "N/A" ? model.resolution : null,
                     model.format && !/^(safetensors|gguf)$/i.test(model.format) ? model.format : null,
                   ].filter(Boolean).join(" · ");
@@ -2216,7 +2267,7 @@ function ModelManager({
               <span>Another model is loaded</span>
             </h3>
             <p className="models-dialog-body">
-              "{pendingLoadModel.activeRuntime?.model}" is loaded as the {(pendingLoadModel.activeRuntime?.label || "active").toLowerCase()} model. Unload it before loading "{pendingLoadModel.modelId}" as the {getModelTypeLabel(pendingLoadModel.targetType).toLowerCase()} model.
+              "{modelDisplayName(pendingLoadModel.activeRuntime?.model)}" is loaded as the {(pendingLoadModel.activeRuntime?.label || "active").toLowerCase()} model. Unload it before loading "{modelDisplayName(pendingLoadModel.modelId)}" as the {getModelTypeLabel(pendingLoadModel.targetType).toLowerCase()} model.
             </p>
             <div className="models-dialog-actions">
               <button type="button" className="btn" onClick={() => setPendingLoadModel(null)} disabled={isUnloading}>
