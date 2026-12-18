@@ -47,8 +47,21 @@ test("resolved launch snapshots validate inherited fields and keep thinking inde
   assert.throws(() => workingProfile({ ...effective, cacheTypeK: "invalid" }), { code: "INVALID_LAUNCH" });
 });
 
-test("invalid fields cannot replace managed settings or escape the original context limit", () => {
-  for (const overrides of [{ model: "other" }, { threads: 0 }, { threads: 2.5 }, { contextSize: 65536 },
+test("global, custom and restored contexts support up to 1M without silent clamping", () => {
+  for (const contextSize of [0, 512, 4096, 32769, 65536, 131072, 1048576]) {
+    const settings = resolveSettings({ contextSize });
+    assert.equal(settings.contextSize, contextSize);
+    const profile = workingProfile({ ...settings, backendKey: "cuda" });
+    assert.equal(resolveSettings({}, profile).contextSize, contextSize);
+  }
+  for (const contextSize of [-1, 511, "8192", 512.5, 1048577, NaN, Infinity]) {
+    assert.throws(() => resolveSettings({ contextSize }), { code: "INVALID_LAUNCH" });
+    assert.throws(() => normalizeProfile({ mode: "custom", overrides: { contextSize } }), { code: "INVALID_LAUNCH" });
+  }
+});
+
+test("invalid fields cannot replace managed settings", () => {
+  for (const overrides of [{ model: "other" }, { threads: 0 }, { threads: 2.5 },
     { lazyMode: "never" }, { mmap: "false" }, { gpuLayers: -2 }, { cacheTypeV: "bad" }, { port: 1 }]) {
     assert.throws(() => normalizeProfile({ mode: "custom", overrides }), { code: "INVALID_LAUNCH" });
   }

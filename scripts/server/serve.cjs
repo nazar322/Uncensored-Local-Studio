@@ -20,6 +20,8 @@ const { normalizeProfile, resolveSettings, parseTuning, availableTuning, command
 const { repositorySource, catalogFor, selectedFiles } = require("./gguf-catalog.cjs");
 const { completionPayload, readSample, readOffload, optimize } = require("./llm-optimize.cjs");
 const { reasoningBudget, reasoningCapabilities, reasoningFields } = require("./llm-reasoning.cjs");
+const { contextMetadata } = require("./gguf-header.cjs");
+const { planContext, nextLowerContext, recordActualContext } = require("./llm-context.cjs");
 
 // HTTP keep-alive agent for llama-server (eliminates TCP handshake per request)
 const llmHttpAgent = new http.Agent({
@@ -1254,10 +1256,10 @@ function parseLlamaDeviceMemory(output) {
     const freeMiB = match[4] ? Number(match[4]) : NaN;
     if (!Number.isFinite(totalMiB) || totalMiB <= 0) continue;
 
-    const usedMiB = Number.isFinite(freeMiB) ? Math.max(0, totalMiB - freeMiB) : 0;
+    const usedMiB = Number.isFinite(freeMiB) ? Math.max(0, totalMiB - freeMiB) : null;
     devices.push({
       gpu_name: match[2].trim(),
-      vram_used_gb: Math.round((usedMiB / 1024) * 100) / 100,
+      vram_used_gb: usedMiB === null ? null : Math.round((usedMiB / 1024) * 100) / 100,
       vram_total_gb: Math.round((totalMiB / 1024) * 100) / 100,
     });
   }
@@ -1603,7 +1605,7 @@ function getTelemetry() {
     ram_used_gb,
     ram_total_gb: roundGb(os.totalmem()),
     gpu_name: llamaVram?.gpu_name || gpu.name,
-    vram_used_gb: Number.isFinite(Number(llamaVram?.vram_used_gb)) ? llamaVram.vram_used_gb : 0,
+    vram_used_gb: Number.isFinite(llamaVram?.vram_used_gb) ? llamaVram.vram_used_gb : 0,
     vram_total_gb: llamaVram?.vram_total_gb || gpu.vram_gb || 0,
   };
 }
@@ -4163,74 +4165,23 @@ function killBackend() {
   });
 }
 
-function chooseAutoContext(modelFilename, isGpu) {
-  const modelSizeGb = getGgufModelSizeGb(modelFilename);
-
-  const lowerFilename = String(modelFilename || "").toLowerCase();
-  const isVisionModel = isVisionModelFilename(lowerFilename);
-  let projectorSizeGb = 0;
-  if (isVisionModel) {
-    try {
-      const files = readdirVisible(LLM_MODELS);
-      const projector = files.find((file) => {
-        const lower = file.toLowerCase();
-        return lower.endsWith(".gguf") && lower.includes("mmproj");
-      });
-      if (projector) {
-        projectorSizeGb = fs.statSync(path.join(LLM_MODELS, projector)).size / (1024 * 1024 * 1024);
-      }
-    } catch (_) {}
+function contextMemory(backend, filename) {
+  // A preview or a reload of the active model should not charge its own
+  // weights twice. Use the pre-load snapshot until that model is unloaded.
+  const active = llmReady && llmSettings.model === filename ? llmSettings.contextPlan : null;
+  const freeRamBytes = active?.freeRamBytes ?? os.freemem();
+  const device = backend.device;
+  const sharedMemory = osPlatform === "darwin" || /Intel.*(?:UHD|Iris|HD Graphics)|Radeon.*(?:\d{3}M|Vega \d+ Graphics)/i.test(device?.name || "");
+  if (sharedMemory || backend.key === "cpu") return { freeRamBytes, freeVramBytes: null, sharedMemory };
+  if (active && llmSettings.backendKey === backend.key) {
+    return { freeRamBytes, freeVramBytes: active.freeVramBytes };
   }
-
-  const systemRamGb = os.totalmem() / (1024 * 1024 * 1024);
-  let vramGb = 0;
-  try {
-    const gpu = getGpuInfo();
-    if (gpu && gpu.vram_gb) {
-      vramGb = gpu.vram_gb;
-    }
-  } catch (_) {}
-
-  let availableGb = 0;
-  let bufferGb = 2.0;
-
-  if (isGpu && vramGb > 0) {
-    availableGb = vramGb;
-    bufferGb = 1.5;
-  } else {
-    availableGb = systemRamGb;
-    bufferGb = 2.5;
-  }
-
-  if (isGpu && vramGb > 0) {
-    const gpuBudgetGb = Math.max(0.5, vramGb - modelSizeGb - projectorSizeGb - bufferGb);
-    const maxFastContext = vramGb < 10 ? 8192 : vramGb < 16 ? 16384 : 32768;
-    if (isVisionModel) {
-      return Math.min(maxFastContext, gpuBudgetGb >= 2.5 ? 8192 : 4096);
-    }
-    if (gpuBudgetGb < 1.5) return 4096;
-    if (gpuBudgetGb < 3.0) return Math.min(maxFastContext, 8192);
-    return Math.min(maxFastContext, 16384);
-  }
-
-  const usableGb = Math.max(0.5, availableGb - modelSizeGb - projectorSizeGb - bufferGb);
-
-  let kvPer4096Gb = 0.55;
-  if (modelSizeGb >= 5.5) {
-    kvPer4096Gb = 1.05;
-  } else if (modelSizeGb >= 4.0) {
-    kvPer4096Gb = 0.85;
-  }
-
-  const estimatedMaxCtx = (usableGb / kvPer4096Gb) * 4096;
-  const contextLadder = [32768, 24576, 16384, 12288, 8192, 4096, 2048];
-  
-  for (const limit of contextLadder) {
-    if (limit <= estimatedMaxCtx) {
-      return limit;
-    }
-  }
-  return 2048;
+  const sample = [getNvidiaVram(), getLlamaVram()].find(gpu =>
+    gpu && Date.now() - gpu.sampledAt < 15000 && gpu.vram_total_gb > 0 && Number.isFinite(gpu.vram_used_gb) &&
+    (gpu.gpu_name === device?.name || (!device && backend.key === "cuda")));
+  const free = sample ? sample.vram_total_gb - sample.vram_used_gb : device?.free_vram_gb;
+  const freeVramBytes = Number.isFinite(free) ? Math.max(0, Math.floor(free * 1024 ** 3)) : null;
+  return { freeRamBytes, freeVramBytes };
 }
 
 function isVisionModelFilename(filename = "") {
@@ -4258,9 +4209,7 @@ function isVisionModelFilename(filename = "") {
 
 function buildLlmLoadProfiles(settings = {}, backend = {}) {
   const requestedContext = Number(settings.contextSize);
-  const safeContext = requestedContext && requestedContext > 0
-    ? Math.max(512, Math.min(4096, requestedContext))
-    : 4096;
+  const safeContext = Math.min(4096, requestedContext || 0);
   const isCpu = backend.key === "cpu" || backend.mode === "CPU";
   const profiles = [
     { name: "requested", gpuLayers: isCpu ? 0 : undefined },
@@ -4287,7 +4236,8 @@ const LLAMA_CPP_UNSUPPORTED_ARCHITECTURES = {
 
 function textModelForLoad(name) {
   try {
-    return requireGguf(LLM_MODELS, path.basename(String(name || "")));
+    const model = requireGguf(LLM_MODELS, path.basename(String(name || "")));
+    return { ...model, ...contextMetadata(model) };
   } catch (err) {
     err.statusCode = 400;
     err.code = "INVALID_TEXT_MODEL";
@@ -4408,7 +4358,6 @@ function buildLlmLaunch(settings, backend, model, port) {
   const isSyclBackend = backend.key === "sycl";
   const requestedGpuLayers = cpu ? 0 : Number(loadProfile.gpuLayers ?? settings.gpuLayers);
   const gpuLayers = isSyclBackend ? getStableSyclGpuLayers(filename, requestedGpuLayers) : requestedGpuLayers;
-  const context = Number(loadProfile.contextSize ?? settings.contextSize);
   const batchSize = Math.max(64, Math.min(isSyclBackend ? 256 : 2048, Number(loadProfile.batchSize ?? settings.batchSize) || 512));
   const effective = {
     ...settings,
@@ -4416,7 +4365,7 @@ function buildLlmLaunch(settings, backend, model, port) {
     backendMode: backend.mode, backendKey: backend.key, backendBinary: path.basename(backend.path),
     loadProfile: loadProfile.name || "requested",
     threads: Math.max(1, Math.min(64, Number(settings.threads) || 4)),
-    contextSize: context > 0 ? Math.max(512, Math.min(32768, context)) : chooseAutoContext(filename, !cpu),
+    contextSize: loadProfile.contextSize ?? settings.contextSize,
     requestedGpuLayers, gpuLayers,
     batchSize, ubatchSize: Math.max(32, Math.min(batchSize, Number(loadProfile.ubatchSize ?? settings.ubatchSize) || 512)),
     flashAttn: !isSyclBackend && (loadProfile.flashAttn ?? settings.flashAttn),
@@ -4498,7 +4447,6 @@ function buildLlmLaunch(settings, backend, model, port) {
     "--host", "127.0.0.1",
     "--port", String(port),
     "-lv", "1",
-    "--ctx-size", String(effective.contextSize),
     "--threads", String(effective.threads),
     "--n-gpu-layers", String(effective.gpuLayers),
     "--parallel", "1",
@@ -4540,7 +4488,10 @@ function buildLlmLaunch(settings, backend, model, port) {
   if (extra.includes("--cpu-moe") || extra.includes("--n-cpu-moe")) {
     if (gpuLayers < 0) throw invalid("Set a fixed GPU layer count before assigning MoE weights to the CPU.");
   }
-  args.push(...extra);
+  const projectorBytes = mmprojPath ? fs.statSync(mmprojPath).size : 0;
+  effective.contextPlan = planContext({ ...model, projectorBytes }, effective, contextMemory(backend, filename), extra);
+  effective.contextSize = effective.contextPlan.tokens;
+  args.push("--ctx-size", String(effective.contextSize), ...extra);
   effective.launchCommand = commandText(backend.path, args);
   // Validate the resolved snapshot before replacing any running model.
   return { args, effective, snapshot: workingProfile(effective) };
@@ -4644,6 +4595,7 @@ async function startLlmWithBackend(settings, backend, model, trial = null) {
     const props = await requestJson(`http://127.0.0.1:${PORT_LLM}/props`, null, 5000).catch(() => null);
     if (llmProc !== proc) throw new Error("llama.cpp stopped while reading model capabilities.");
     Object.assign(llmSettings, reasoningCapabilities(props, llmSettings.enableThinking));
+    recordActualContext(llmSettings, props?.default_generation_settings?.n_ctx);
   }
   llmReady = true;
   return launch.snapshot;
@@ -6183,7 +6135,7 @@ async function measureLlmTrial(plan, backend, model, state, signal) {
     const url = `http://127.0.0.1:${PORT_LLM}`;
     const props = await requestJson(url + "/props", null, 10000, signal);
     const actualContext = props.default_generation_settings?.n_ctx;
-    if (actualContext && actualContext !== plan.effective.contextSize) {
+    if (actualContext && actualContext !== plan.effective.contextSize && actualContext !== plan.effective.contextPlan.allocatedTokens) {
       throw new Error("The backend changed the context size during fitting.");
     }
     state.phase = "Warming up";
@@ -6830,8 +6782,7 @@ function isOomError(msg) {
 
 async function retryLowerContext() {
   const currentCtx = llmSettings.contextSize || 4096;
-  const contextLadder = [32768, 24576, 16384, 12288, 8192, 4096, 2048, 1024, 512];
-  const nextLimit = contextLadder.find(limit => limit < currentCtx);
+  const nextLimit = nextLowerContext(currentCtx);
   if (!nextLimit) {
     throw new Error("Cannot lower context size any further.");
   }
