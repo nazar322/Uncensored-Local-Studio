@@ -174,7 +174,15 @@ At the first launch after the update, ULS records existing model filenames in `a
 
 Under **Custom → Advanced**, check **Supported arguments** for the installed backend. For example, `--fit-target 1024` reserves a target of 1024 MiB of free GPU memory when fitting. Separate flags with spaces or new lines. ULS validates supported tuning flags and their values. It manages paths, networking, and the settings that have dedicated controls.
 
-**Preview launch command** shows the first planned launch. A busy port or backend fallback can change the command. Open properties while the model is loaded to see the actual command. **Save** applies changes at the next launch. **Save & load** starts the model immediately. **Reset** returns to the model's original default mode. **Restore last working settings** retrieves a snapshot after a successful launch. Save to keep either change.
+**Preview launch command** shows the first planned launch. A busy port or backend fallback can change the command. Open properties while the model is loaded to see the actual command. **Save** applies launch settings at the next load. **Save & load** starts the model immediately. **Reset** returns to the model's original default mode and clears the reasoning limit. **Restore last working settings** retrieves a snapshot after a successful launch. Save to keep either change.
+
+#### Reasoning in chat
+
+After loading a text model, use **Think** beside the message box to choose the reasoning level for the next message. ULS remembers the selection for each model on this device. The menu follows the loaded chat template. Qwen4 offers **Off**, **Low**, **High** and **XHigh**. A model with a simple thinking switch offers **Off** and **On**. If the template has no controls, the menu stays hidden.
+
+Open **Models → Text → ⋯ → Model properties → Advanced → Reasoning budget** in any launch mode. **Unlimited** is the default. To limit how many tokens the model can spend thinking, choose **Token limit**, enter a positive whole number and select **Save**. The change applies to the next message without reloading the model. **Off** skips thinking regardless of the budget.
+
+The context window and **Settings → Text generation → Max response tokens** still limit the combined length of thinking and the final answer. If the model runs out of space before answering, try a smaller reasoning budget or a lower effort.
 
 #### Optimize a text model
 

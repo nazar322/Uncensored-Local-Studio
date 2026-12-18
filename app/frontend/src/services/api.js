@@ -464,8 +464,8 @@ export function previewLlm(model, options, profile, signal) {
   return postLlm("preview", { model, globals: launchSettings(options), profile }, signal);
 }
 
-export function saveModelProfile(model, options, profile) {
-  return postLlm("model-settings", { model, globals: launchSettings(options), profile });
+export function saveModelProfile(model, options, profile, reasoningBudget) {
+  return postLlm("model-settings", { model, globals: launchSettings(options), profile, reasoningBudget });
 }
 
 export async function stopLlm() {
@@ -479,6 +479,7 @@ export async function chatWithLlm(messages, options = {}) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       messages,
+      reasoning_effort: options.reasoningEffort,
       temperature: options.temperature,
       max_tokens: options.maxTokens,
       // New sampling parameters
@@ -509,6 +510,7 @@ export async function streamChatWithLlm(messages, options = {}, onToken = () => 
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       messages,
+      reasoning_effort: options.reasoningEffort,
       temperature: options.temperature,
       max_tokens: options.maxTokens,
       stream: true,

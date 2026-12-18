@@ -16,8 +16,13 @@ import katex from "katex";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import "katex/dist/katex.min.css";
 
-// Splits model reasoning from the answer. Reasoning is always extracted (and shown collapsed
-// when Deep Think is off), because some models think even when it was not requested.
+function effortLabel(level) {
+  if (typeof level !== "string") return "";
+  if (level === "xhigh") return "XHigh";
+  return level.charAt(0).toUpperCase() + level.slice(1);
+}
+
+// Some models emit reasoning even if it was not requested.
 const processMessageContent = (rawText, apiReasoning = "") => {
   if (typeof rawText !== "string") {
     return { content: rawText, reasoning: apiReasoning || "" };
@@ -208,10 +213,13 @@ function TextChat({
   const [attachments, setAttachments] = useState([]);
   const fileInputRef = useRef(null);
   const supportsVision = Boolean(status.ready && status.settings?.supportsVision);
-  const supportsThinking = Boolean(status.ready && status.settings?.supportsThinking);
-  const deepThinkEnabled = status.ready
-    ? status.settings?.enableThinking === true
-    : textSettings?.enableThinking === true;
+  const reasoningLevels = status.ready ? status.settings?.reasoningLevels || [] : [];
+  const activeModel = status.settings?.model;
+  const savedEffort = textSettings?.reasoningByModel?.[activeModel];
+  const reasoningEffort = reasoningLevels.includes(savedEffort)
+    ? savedEffort : status.settings?.defaultReasoningEffort;
+  const thinkingEnabled = Boolean(reasoningEffort && reasoningEffort !== "off");
+  const budget = status.settings?.reasoningBudget;
   const visionStatus = status.settings?.visionStatus || "Image input requires a matching mmproj projector file.";
 
   const resizeComposerInput = useCallback(() => {
@@ -352,33 +360,11 @@ function TextChat({
     loadingModelRef.current = loadingModel;
   }, [loadingModel]);
 
-  const handleThinkingToggle = async () => {
-    const enabled = !deepThinkEnabled;
-    const nextSettings = { ...textSettings, enableThinking: enabled };
-
-    if (!status.ready || !status.settings?.model) {
-      setTextSettings(nextSettings);
-      return;
-    }
-
-    const reload = await showConfirm({
-      title: enabled ? "Reload With DeepThink?" : "Reload Without DeepThink?",
-      message: "Changing DeepThink requires reloading the text model before it affects new replies. Reload now, or skip and keep the currently loaded model as-is?",
-      confirmLabel: "Reload",
-      cancelLabel: "Skip",
-    });
-    if (!reload) return;
-
-    setIsBusy(true);
-    try {
-      const result = await startLlm(status.settings.model, nextSettings);
-      setTextSettings(nextSettings);
-      setStatus({ ...status, ...result, ready: true, running: true, settings: result.settings });
-    } catch (err) {
-      showAlert({ title: "Text Model Reload Failed", message: err.message || String(err), danger: true });
-    } finally {
-      setIsBusy(false);
-    }
+  const changeReasoning = (level) => {
+    setTextSettings(current => ({
+      ...current,
+      reasoningByModel: { ...current.reasoningByModel, [activeModel]: level },
+    }));
   };
 
   useEffect(() => {
@@ -686,10 +672,8 @@ function TextChat({
       let thinkingEndedAt = null;
       let thinkingDuration = 0;
 
-      const thinkingEnabled = deepThinkEnabled;
-      const manualMaxTokens = textSettings?.maxTokens || 1024;
       const effectiveMaxTokens = textSettings?.responseTokenMode === "manual"
-        ? (thinkingEnabled ? Math.max(manualMaxTokens, 1024) : manualMaxTokens)
+        ? (textSettings.maxTokens || 1024)
         : getAutoMaxResponseTokens(promptTokenEstimate, thinkingEnabled);
 
       const response = await streamChatWithLlm(requestMessages, {
@@ -700,7 +684,7 @@ function TextChat({
         minP: textSettings?.minP,
         repeatPenalty: textSettings?.repeatPenalty,
         seed: textSettings?.seed,
-        enableThinking: thinkingEnabled,
+        reasoningEffort,
         useWeb: useWebSearch,
         timeFilter: webTimeFilter,
         signal: controller.signal,
@@ -791,6 +775,7 @@ function TextChat({
         tokens: exactTokens,
         tokensPerSecond: exactTokensPerSecond,
         seconds: exactSeconds,
+        reasoningEffort,
         finishReason: response.finishReason || null,
         truncated: response.finishReason === "length",
       };
@@ -975,17 +960,18 @@ function TextChat({
               <Globe2 size={15} />
               <span>Web</span>
             </button>
-            {status.ready && supportsThinking && (
-              <button
-                type="button"
-                className={`chat-composer-chip ${deepThinkEnabled ? "active" : ""}`}
-                onClick={handleThinkingToggle}
-                aria-pressed={deepThinkEnabled}
-                title={deepThinkEnabled ? "Disable DeepThink reasoning" : "Enable DeepThink reasoning"}
-              >
-                <Brain size={15} />
-                <span>Think</span>
-              </button>
+            {reasoningLevels.length > 0 && (
+              <label className={`chat-composer-chip chat-effort ${thinkingEnabled ? "active" : ""}`}
+                title={`Reasoning effort · Budget ${budget > 0 ? budget.toLocaleString() + " tokens" : "Unlimited"}`}>
+                <Brain size={15} aria-hidden="true" />
+                <span className="chat-effort-name">Think</span>
+                <span>{effortLabel(reasoningEffort)}</span>
+                <ChevronDown size={13} aria-hidden="true" />
+                <select aria-label="Reasoning effort" value={reasoningEffort} disabled={isBusy}
+                  onChange={event => changeReasoning(event.target.value)}>
+                  {reasoningLevels.map(level => <option key={level} value={level}>{effortLabel(level)}</option>)}
+                </select>
+              </label>
             )}
           </div>
 
@@ -1224,7 +1210,9 @@ function TextChat({
                           <>
                             {message.generationStats.truncated && (
                               <div className="chat-generation-warning">
-                                Response reached the token limit. Ask "continue" or switch Max Response Tokens to Manual for a larger cap.
+                                {displayReasoning && !hasDisplayContent
+                                  ? "The model reached the reply limit while thinking. Try a lower reasoning level or a smaller reasoning budget."
+                                  : 'Response reached the token limit. Ask "continue" or increase Max response tokens.'}
                               </div>
                             )}
                             <div className={`chat-generation-stats ${message.generationStats.status}`}>
@@ -1233,7 +1221,8 @@ function TextChat({
                               ) : message.generationStats.status === "streaming" ? (
                                 <><Zap size={12} aria-hidden="true" /> {message.generationStats.tokensPerSecond.toFixed(1)} tok/s</>
                               ) : (
-                                <>{message.generationStats.tokens} tokens · {formatGenerationTime(message.generationStats.seconds)}</>
+                                <>{message.generationStats.tokens} tokens · {formatGenerationTime(message.generationStats.seconds)}
+                                  {message.generationStats.reasoningEffort && ` · Think ${effortLabel(message.generationStats.reasoningEffort)}`}</>
                               )}
                             </div>
                           </>

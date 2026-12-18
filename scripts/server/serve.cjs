@@ -19,6 +19,7 @@ const { ggufDownloadPlan, applyGgufMetadata, downloadGgufParts } = require("./gg
 const { normalizeProfile, resolveSettings, parseTuning, availableTuning, commandText, workingProfile, invalid } = require("./llm-launch.cjs");
 const { repositorySource, catalogFor, selectedFiles } = require("./gguf-catalog.cjs");
 const { completionPayload, readSample, readOffload, optimize } = require("./llm-optimize.cjs");
+const { reasoningBudget, reasoningCapabilities, reasoningFields } = require("./llm-reasoning.cjs");
 
 // HTTP keep-alive agent for llama-server (eliminates TCP handshake per request)
 const llmHttpAgent = new http.Agent({
@@ -2875,10 +2876,7 @@ async function waitForLlmReady(maxAttempts = 240, expectedProc = llmProc, expect
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     signal?.throwIfAborted();
     if (!expectedProc || llmProc !== expectedProc) throw new Error(llmError || "llama.cpp exited during startup.");
-    if (await pingLlmReady(expectedModel)) {
-      llmReady = true;
-      return;
-    }
+    if (await pingLlmReady(expectedModel)) return;
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   throw new Error(`llama.cpp did not become ready within ${Math.round(maxAttempts / 120)} minutes.`);
@@ -4310,6 +4308,7 @@ function prepareLlm(model, globals, draft) {
   const persistedSettings = getLlmModelSettings(filename);
   const profile = normalizeProfile(draft ?? persistedSettings.profile);
   const settings = resolveSettings(globals, profile);
+  settings.reasoningBudget = reasoningBudget(persistedSettings.reasoningBudget);
   if (Object.hasOwn(persistedSettings, "projector")) settings.mmproj = persistedSettings.projector;
   if (settings.lazyMode === "on" && !settings.mmap) throw invalid("On-demand reads require memory mapping.");
   if (settings.lazyMode !== "auto" && architecture !== "qwen4exp") throw invalid("This model has no Qwen4 Engram table.");
@@ -4425,7 +4424,8 @@ function buildLlmLaunch(settings, backend, model, port) {
     cacheTypeV: isSyclBackend ? "q4_0" : loadProfile.cacheTypeV || settings.cacheTypeV,
     mlock: cpu && settings.mlock,
     enableThinking: !(isSyclBackend && gpuLayers === 0) && (loadProfile.enableThinking ?? settings.enableThinking),
-    supportsThinking: /deepseek|qwen3|gemma-4|gemma4|think|r1|e2b|reasoning/i.test(filename),
+    supportsReasoningBudget: supports("--reasoning-budget"),
+    ...reasoningCapabilities(null),
   };
   delete effective.__loadProfile;
 
@@ -4525,14 +4525,8 @@ function buildLlmLaunch(settings, backend, model, port) {
   effective.engramOnDemand = loading.engramOnDemand;
   if (effective.engramOnDemand) effective.mlock = false;
   
-  if (effective.enableThinking === false) {
-    args.push("--reasoning", "off");           // ✅ Disable reasoning/thinking completely
-  } else if (effective.supportsThinking) {
-    args.push("--reasoning", "on");            // ✅ Enable reasoning for supported models
-  }
-  if (effective.enableThinking === true && effective.supportsThinking) {
-    args.push("--reasoning-format", "deepseek"); // ✅ Extract thoughts into reasoning_content
-  }
+  // Keep the template available so each chat request can select its own effort.
+  if (supports("--reasoning")) args.push("--reasoning", "auto");
   if (mmprojPath) {
     args.push("--mmproj", mmprojPath);
   }
@@ -4646,6 +4640,12 @@ async function startLlmWithBackend(settings, backend, model, trial = null) {
   });
 
   await waitForLlmReady(backend.key === "cpu" ? 720 : 360, proc, filename, trial?.signal);
+  if (!trial) {
+    const props = await requestJson(`http://127.0.0.1:${PORT_LLM}/props`, null, 5000).catch(() => null);
+    if (llmProc !== proc) throw new Error("llama.cpp stopped while reading model capabilities.");
+    Object.assign(llmSettings, reasoningCapabilities(props, llmSettings.enableThinking));
+  }
+  llmReady = true;
   return launch.snapshot;
 }
 
@@ -6430,7 +6430,18 @@ const server = http.createServer(async (req, res) => {
       const requested = buildLlmLoadProfiles(settings, backend)[0];
       const port = llmProc ? PORT_LLM : await findAvailableLlmPort();
       const { effective } = buildLlmLaunch({ ...settings, __loadProfile: requested }, backend, model, port);
-      if (save) updateLlmModelSettings(model.filename, { profile });
+      if (save) {
+        const patch = { profile };
+        if (body.reasoningBudget !== undefined) {
+          patch.reasoningBudget = reasoningBudget(body.reasoningBudget);
+          if (patch.reasoningBudget !== -1 && !effective.supportsReasoningBudget) {
+            throw invalid("This llama.cpp backend does not support a reasoning budget.");
+          }
+          effective.reasoningBudget = patch.reasoningBudget;
+        }
+        updateLlmModelSettings(model.filename, patch);
+        if (llmSettings.model === model.filename) llmSettings.reasoningBudget = effective.reasoningBudget;
+      }
       return json(res, 200, {
         ok: true, model: model.filename, profile, effective,
         supportedArgs: availableTuning(flag => llamaServerSupportsFlag(backend.path, flag)),
@@ -6937,11 +6948,13 @@ async function augmentMessagesWithWebSearch(messages, body) {
 async function doLlmChat(req, res, body, retryCount = 0) {
   try {
     const isStream = body.stream === true;
+    const reasoning = reasoningFields(llmSettings, body.reasoning_effort);
     const rawMessages = Array.isArray(body.messages) ? body.messages : [];
     const webAugmentation = await augmentMessagesWithWebSearch(rawMessages, body);
     const requestData = JSON.stringify({
       model: llmSettings.model || "local-model",
       messages: webAugmentation.messages,
+      ...reasoning,
       temperature: Number.isFinite(Number(body.temperature)) ? Number(body.temperature) : 0.7,
       max_tokens: Math.max(1, Math.min(4096, Number(body.max_tokens) || Number(body.maxTokens) || 1024)),
       stream: isStream,
@@ -7052,7 +7065,7 @@ async function doLlmChat(req, res, body, retryCount = 0) {
       }
     }
   } catch (err) {
-    return json(res, 500, { ok: false, error: err.message || String(err) });
+    return json(res, jsonErrorStatus(err), { ok: false, error: err.message || String(err) });
   }
 }
 
@@ -7086,6 +7099,7 @@ async function benchmarkLlmBackend(model, backend, baseSettings = {}) {
       { role: "system", content: "You are a concise local benchmark assistant." },
       { role: "user", content: prompt },
     ],
+    reasoning_effort: "none",
     temperature: 0.2,
     max_tokens: 64,
     stream: false,
