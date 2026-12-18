@@ -176,6 +176,14 @@ Under **Custom → Advanced**, check **Supported arguments** for the installed b
 
 **Preview launch command** shows the first planned launch. A busy port or backend fallback can change the command. Open properties while the model is loaded to see the actual command. **Save** applies launch settings at the next load. **Save & load** starts the model immediately. **Reset** returns to the model's original default mode and clears the reasoning limit. **Restore last working settings** retrieves a snapshot after a successful launch. Save to keep either change.
 
+#### Context planning
+
+With **Automatic** or a context size of `0`, ULS reads the GGUF training context and estimates the memory needed by the model, the selected vision projector and the attention cache. The estimate accounts for K and V precision separately. For Qwen4 it includes the indexer cache and recurrent state, and discounts the Engram tensor only when on-demand reads are enabled.
+
+Auto uses available RAM and dedicated GPU memory. It reserves 1,536 MiB of RAM, a GPU margin of 1,024 MiB by default, and leaves 25% of the remaining cache budget for runtime variation. A preview of the loaded model reuses the pre-load memory reading to avoid counting its weights twice. Missing context or cache metadata limits Auto to at most 4,096 tokens. The suggested size is an estimate. A model's training context can be much larger than the available memory allows.
+
+The launch API accepts `contextSize` values of `0` or 512–1,048,576 tokens in global settings and Custom overrides. The current settings controls still go up to 32K. `POST /api/llm/preview` returns `effective.contextPlan` with the requested, native, automatic and planned lengths, memory estimates in bytes and warnings. Manual values above the native context or memory estimate produce warnings. After loading, `GET /api/llm/status` reports the backend's per-slot length in `settings.contextSize` when available. The context covers the prompt, history, thinking and answer. The reply limit is separate.
+
 #### Reasoning in chat
 
 After loading a text model, use **Think** beside the message box to choose the reasoning level for the next message. ULS remembers the selection for each model on this device. The menu follows the loaded chat template. Qwen4 offers **Off**, **Low**, **High** and **XHigh**. A model with a simple thinking switch offers **Off** and **On**. If the template has no controls, the menu stays hidden.

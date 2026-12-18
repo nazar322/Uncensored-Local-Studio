@@ -7,13 +7,21 @@ const DEFAULTS = {
   batchSize: 512, ubatchSize: 512, cacheTypeK: "q8_0", cacheTypeV: "q8_0",
   mmap: true, mlock: false, lazyMode: "auto", flashAttn: true, cachePrompt: true,
 };
-const ranges = { contextSize: [0, 32768], threads: [1, 64], gpuLayers: [-1, 999], batchSize: [64, 2048], ubatchSize: [32, 2048] };
+const MAX_CONTEXT_SIZE = 1024 * 1024;
+const ranges = { contextSize: [0, MAX_CONTEXT_SIZE], threads: [1, 64], gpuLayers: [-1, 999], batchSize: [64, 2048], ubatchSize: [32, 2048] };
 const choices = {
   cacheTypeK: ["q4_0", "q8_0", "f16"], cacheTypeV: ["q4_0", "q8_0", "f16"],
   lazyMode: ["auto", "on", "off"],
 };
 function invalid(message) {
   return Object.assign(new Error(message), { code: "INVALID_LAUNCH", statusCode: 400 });
+}
+
+function validateRange(key, value) {
+  const [min, max] = ranges[key];
+  if (!Number.isInteger(value) || value < min || value > max || (key === "contextSize" && value > 0 && value < 512)) {
+    throw invalid(`Invalid ${key}. Use ${key === "contextSize" ? "0 or 512" : min} to ${max}.`);
+  }
 }
 
 function normalizeProfile(profile = { mode: "global" }) {
@@ -23,10 +31,7 @@ function normalizeProfile(profile = { mode: "global" }) {
   for (const [key, value] of Object.entries(profile.overrides || {})) {
     if (!Object.hasOwn(DEFAULTS, key)) throw invalid(`Unknown launch setting: ${key}.`);
     if (ranges[key]) {
-      const [min, max] = ranges[key];
-      if (!Number.isInteger(value) || value < min || value > max || (key === "contextSize" && value > 0 && value < 512)) {
-        throw invalid(`Invalid ${key}. Use ${key === "contextSize" ? "0 or 512" : min} to ${max}.`);
-      }
+      validateRange(key, value);
     } else if (choices[key] ? !choices[key].includes(value) :
       key === "preferredBackend" ? typeof value !== "string" || !/^[a-z0-9_-]{1,32}$/i.test(value) : typeof value !== "boolean") {
       throw invalid(`Invalid ${key}.`);
@@ -46,8 +51,10 @@ function resolveSettings(globalSettings = {}, profile) {
       if (globalSettings[key] != null) result[key] = globalSettings[key];
     }
   }
+  Object.assign(result, overrides);
+  validateRange("contextSize", result.contextSize);
   return {
-    ...Object.assign(result, overrides), profileMode: mode, extraArgs: extraArgs || "",
+    ...result, profileMode: mode, extraArgs: extraArgs || "",
     enableThinking: globalSettings.enableThinking === true,
     performanceProfile: mode === "global" ? globalSettings.performanceProfile || "balanced" : mode,
     mmproj: globalSettings.mmproj,
@@ -117,4 +124,4 @@ function workingProfile(settings) {
   return normalizeProfile({ mode: "custom", overrides, extraArgs: settings.extraArgs });
 }
 
-module.exports = { normalizeProfile, resolveSettings, parseTuning, availableTuning, commandText, workingProfile, invalid };
+module.exports = { MAX_CONTEXT_SIZE, normalizeProfile, resolveSettings, parseTuning, availableTuning, commandText, workingProfile, invalid };
