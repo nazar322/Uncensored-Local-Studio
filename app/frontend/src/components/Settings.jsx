@@ -13,6 +13,8 @@ import {
   getBackendOptions,
 } from "../services/api";
 import { THEMES } from "../themes";
+import { GlobalContextSize } from "./ContextSize";
+import { contextTokens } from "../utils/contextSize";
 import "../styles/settings.css";
 
 const ASPECT_RATIOS = [
@@ -185,6 +187,7 @@ function HardwareSummary({ specs }) {
 
 // ─── Main Settings Component ───
 function Settings({
+  isActive,
   constraints,
   setConstraints,
   activeModel,
@@ -240,13 +243,16 @@ function Settings({
     "gpuLayers", "batchSize", "cacheTypeK", "cacheTypeV", "preferredBackend"
   ];
 
+  const contextSize = contextTokens(pendingTextSettings.contextSize ?? 0);
   const hasPendingChanges = textSettings && pendingTextSettings && EDITABLE_TEXT_KEYS.some(key => {
+    if (key === "contextSize") return contextSize !== (textSettings.contextSize ?? 0);
     return pendingTextSettings[key] !== textSettings[key];
   });
 
   const handleSaveTextSettings = async () => {
+    if (contextSize === null) return;
     try {
-      setTextSettings(pendingTextSettings);
+      setTextSettings({ ...pendingTextSettings, contextSize });
       if (llmStatus.ready) {
         await stopLlm();
         setLlmStatus((prev) => ({ ...prev, ready: false, running: false }));
@@ -456,6 +462,7 @@ function Settings({
   };
 
   const handleBenchmarkTextBackend = async () => {
+    if (contextSize === null) return;
     const model = llmStatus.settings?.model;
     if (!model) {
       showAlert({ title: "No Text Model Loaded", message: "Load a GGUF text model before benchmarking.", danger: true });
@@ -465,6 +472,7 @@ function Settings({
     try {
       const result = await benchmarkLlm(model, {
         ...pendingTextSettings,
+        contextSize,
         includeCpu: true,
       });
       const winner = result.winner;
@@ -833,16 +841,10 @@ function Settings({
               rows={3}
             />
           </SettingRow>
-          <SettingRow title="Context size" description="Model memory limit. 0 uses the model default (recommended)">
-            <Slider
-              label="Context size"
-              value={pendingTextSettings.contextSize || 0}
-              min={0}
-              max={32768}
-              step={512}
-              onChange={(e) => updateTextSetting("contextSize", parseInt(e.target.value))}
-            />
-          </SettingRow>
+          {isActive && <li className="row-item settings-context">
+            <GlobalContextSize settings={pendingTextSettings} activeModel={llmStatus.ready ? llmStatus.settings?.model : null}
+              onChange={value => updateTextSetting("contextSize", value)} />
+          </li>}
         </ul>
 
         <div className="page-section-label settings-group-label">Generation</div>
@@ -977,12 +979,12 @@ function Settings({
             <div className="settings-savebar-text">
               <div className="settings-savebar-title">Unsaved text settings</div>
               <div className="settings-savebar-meta">
-                {llmStatus.ready
+                {contextSize === null ? "Enter a valid context size before saving." : llmStatus.ready
                   ? "Saving unloads the running text model to apply the changes."
                   : "Changes apply the next time a model loads."}
               </div>
             </div>
-            <button type="button" className="btn btn-primary" onClick={handleSaveTextSettings}>
+            <button type="button" className="btn btn-primary" disabled={contextSize === null} onClick={handleSaveTextSettings}>
               Save and apply
             </button>
           </div>

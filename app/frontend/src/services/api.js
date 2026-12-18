@@ -422,7 +422,7 @@ export async function searchHuggingFaceModels(query = "", filters = [], page = 1
 }
 
 // Keep prompt and sampling settings out of launch requests and previews.
-function launchSettings(options = {}) {
+export function launchSettings(options = {}) {
   const keys = ["threads", "contextSize", "gpuLayers", "enableThinking", "flashAttn", "cacheTypeK",
     "cacheTypeV", "mlock", "mmap", "cachePrompt", "batchSize", "ubatchSize", "performanceProfile", "preferredBackend"];
   return Object.fromEntries(keys.map(key => [key, options[key]]));

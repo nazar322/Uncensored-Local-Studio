@@ -521,6 +521,13 @@
 }
 
 @media (max-width: 560px) {
+  .settings-savebar .btn {
+    min-height: 34px;
+    height: auto;
+    padding-block: 5px;
+    white-space: normal;
+  }
+
   .settings-ratio-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
