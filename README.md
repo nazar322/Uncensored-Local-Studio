@@ -178,11 +178,17 @@ Under **Custom → Advanced**, check **Supported arguments** for the installed b
 
 #### Context planning
 
+Open **Settings → Text generation → Context size** to choose **Auto**, a preset from **8K** to **1M** (8,192 to 1,048,576 tokens, doubling at each step), or **Custom** for any whole number from 512 to 1,048,576. The context covers the prompt, history, thinking and answer. The reply limit is separate.
+
+**Estimate for** previews the current global settings for an installed text model without loading it or changing its profile. The preview shows the planned length, native limit, estimated KV cache and any recurrent state. It flags requests above the native limit or estimated memory budget and shows when llama.cpp rounds up the allocation.
+
+To set the context for one model, open **Models → Text → ⋯ → Model properties → Custom → Performance**. **Use global** follows future changes to the global context. **Auto** lets ULS choose a length for this model even when the global length is fixed. Models with an **Automatic** launch profile already choose their own context.
+
 With **Automatic** or a context size of `0`, ULS reads the GGUF training context and estimates the memory needed by the model, the selected vision projector and the attention cache. The estimate accounts for K and V precision separately. For Qwen4 it includes the indexer cache and recurrent state, and discounts the Engram tensor only when on-demand reads are enabled.
 
 Auto uses available RAM and dedicated GPU memory. It reserves 1,536 MiB of RAM, a GPU margin of 1,024 MiB by default, and leaves 25% of the remaining cache budget for runtime variation. A preview of the loaded model reuses the pre-load memory reading to avoid counting its weights twice. Missing context or cache metadata limits Auto to at most 4,096 tokens. The suggested size is an estimate. A model's training context can be much larger than the available memory allows.
 
-The launch API accepts `contextSize` values of `0` or 512–1,048,576 tokens in global settings and Custom overrides. The current settings controls still go up to 32K. `POST /api/llm/preview` returns `effective.contextPlan` with the requested, native, automatic and planned lengths, memory estimates in bytes and warnings. Manual values above the native context or memory estimate produce warnings. After loading, `GET /api/llm/status` reports the backend's per-slot length in `settings.contextSize` when available. The context covers the prompt, history, thinking and answer. The reply limit is separate.
+The launch API accepts `contextSize` values of `0` or 512–1,048,576 tokens in global settings and Custom overrides. `POST /api/llm/preview` returns `effective.contextPlan` with the requested, native, automatic and planned lengths, memory estimates in bytes and warnings. After loading, `GET /api/llm/status` reports the backend's per-slot length in `settings.contextSize` when available.
 
 #### Reasoning in chat
 

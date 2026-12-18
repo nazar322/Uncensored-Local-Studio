@@ -873,6 +873,7 @@ function App() {
 
         <div style={{ display: activeTab === "settings" ? "flex" : "none", flex: 1, flexDirection: "column", overflow: "hidden" }}>
           <Settings
+            isActive={activeTab === "settings"}
             constraints={constraints}
             setConstraints={setConstraints}
             activeModel={activeModel}
