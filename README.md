@@ -166,13 +166,15 @@ Open **Models → Text → ⋯ → Model properties** beside an installed model.
 
 | Mode | How launch settings are chosen |
 | :--- | :--- |
-| Global settings | Follows **Settings → Text generation**. This is the default for existing models. |
-| Automatic | Uses hardware-based defaults, automatic GPU fitting and automatic context selection. |
+| Automatic | Default for newly added models. Uses hardware-based defaults, automatic GPU fitting and automatic context selection. |
+| Global settings | Follows **Settings → Text generation**. Models already installed at upgrade keep this default. |
 | Custom | Overrides selected values for this model. Blank fields inherit global values. |
+
+At the first launch after the update, ULS records existing model filenames in `app/config/llm-profile-defaults.json`. Saved profiles always take precedence. Later downloads, imports, linked files and models copied into the library start in **Automatic** mode. Optimization runs only when requested.
 
 Under **Custom → Advanced**, check **Supported arguments** for the installed backend. For example, `--fit-target 1024` reserves a target of 1024 MiB of free GPU memory when fitting. Separate flags with spaces or new lines. ULS validates supported tuning flags and their values. It manages paths, networking, and the settings that have dedicated controls.
 
-**Preview launch command** shows the first planned launch. A busy port or backend fallback can change the command. Open properties while the model is loaded to see the actual command. **Save** applies changes at the next launch. **Save & load** starts the model immediately. **Reset** returns to global settings, and **Restore last working settings** retrieves a snapshot after a successful launch. Save to keep either change.
+**Preview launch command** shows the first planned launch. A busy port or backend fallback can change the command. Open properties while the model is loaded to see the actual command. **Save** applies changes at the next launch. **Save & load** starts the model immediately. **Reset** returns to the model's original default mode. **Restore last working settings** retrieves a snapshot after a successful launch. Save to keep either change.
 
 #### Optimize a text model
 

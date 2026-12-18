@@ -13,7 +13,7 @@ const { spawn, spawnSync, execSync, exec, execFile } = require("child_process");
 const { comprehensiveWebSearch } = require("../search/core");
 const { detectModelKindCached } = require("./model-kind.cjs");
 const {
-  ggufParts, selectGgufFile, ggufSize, hasGgufHeader, inspectGguf, requireGguf, listGgufModels, ggufLoadOptions,
+  ggufParts, selectGgufFile, ggufSize, hasGgufHeader, inspectGguf, requireGguf, listGgufModels, loadGlobalProfileDefaults, ggufLoadOptions,
 } = require("./gguf.cjs");
 const { ggufDownloadPlan, applyGgufMetadata, downloadGgufParts } = require("./gguf-download.cjs");
 const { normalizeProfile, resolveSettings, parseTuning, availableTuning, commandText, workingProfile, invalid } = require("./llm-launch.cjs");
@@ -126,6 +126,13 @@ const LLM_MODEL_SETTINGS_PATH = path.join(LLM_CONFIG_DIR, "llm-model-settings.js
 const LLM_BENCHMARK_PATH = path.join(LLM_CONFIG_DIR, "llm-benchmarks.json");
 if (!fs.existsSync(LLM_CONFIG_DIR)) {
   fs.mkdirSync(LLM_CONFIG_DIR, { recursive: true });
+}
+let globalProfileDefaults;
+try {
+  globalProfileDefaults = loadGlobalProfileDefaults(path.join(LLM_CONFIG_DIR, "llm-profile-defaults.json"), LLM_MODELS);
+} catch (err) {
+  // Preserve the old behavior if the library or its settings cannot be read.
+  console.warn("Could not initialize text model defaults. Keeping global defaults.", err.message);
 }
 const SPEECH_MODELS = path.join(ROOT, "app", "speech-models");
 if (!fs.existsSync(SPEECH_MODELS)) {
@@ -1329,11 +1336,10 @@ function savePersistedLlmModelSettings(settings) {
   writeJsonFile(LLM_MODEL_SETTINGS_PATH, settings && typeof settings === "object" ? settings : { models: {} });
 }
 
-function getLlmModelSettings(filename) {
-  const safeFilename = path.basename(String(filename || ""));
-  if (!safeFilename) return {};
-  const settings = getPersistedLlmModelSettings();
-  return settings.models?.[safeFilename] || {};
+function getLlmModelSettings(filename, models = getPersistedLlmModelSettings().models) {
+  const saved = models?.[filename];
+  const defaultProfileMode = !globalProfileDefaults || globalProfileDefaults.has(filename) ? "global" : "auto";
+  return { ...saved, defaultProfileMode, profile: saved?.profile ?? { mode: defaultProfileMode } };
 }
 
 function updateLlmModelSettings(filename, patch) {
@@ -2055,6 +2061,7 @@ function getLlmModels() {
   const saved = getPersistedLlmModelSettings().models || {};
   return listGgufModels(LLM_MODELS, readdirVisible(LLM_MODELS)).map(model => {
     const { filename, modelPath, parts, missingParts, sizeBytes, detectedKind } = model;
+    const { profile, defaultProfileMode } = getLlmModelSettings(filename, saved);
     return {
       filename,
       name: parts.length > 1 ? filename.replace(/-00001-of-\d{5}\.gguf$/i, ".gguf") : filename,
@@ -2065,7 +2072,8 @@ function getLlmModels() {
       detectedKind,
       ...describeLinkedModel(modelPath),
       partCount: parts.length,
-      profileMode: saved[filename]?.profile?.mode || "global",
+      profileMode: profile.mode,
+      defaultProfileMode,
       architecture: model.architecture,
       missingParts,
       missing: missingParts.length > 0,
