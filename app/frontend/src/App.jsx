@@ -148,7 +148,7 @@ function App() {
         return {
           ...parsed,
           enableThinking: parsed.enableThinking === true,
-          maxTokens: !parsed.maxTokens || parsed.maxTokens === 384 ? 1024 : parsed.maxTokens,
+          maxTokens: !parsed.maxTokens || (parsed.maxTokens === 384 && parsed.responseTokenMode !== "manual") ? 1024 : parsed.maxTokens,
           responseTokenMode: parsed.responseTokenMode || "auto",
         };
       } catch (_) {}

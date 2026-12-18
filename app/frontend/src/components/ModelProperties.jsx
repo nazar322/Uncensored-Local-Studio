@@ -39,6 +39,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [advanced, setAdvanced] = useState(false);
+  const [budgetInput, setBudgetInput] = useState(null);
   const [showOptimizer, setShowOptimizer] = useState(false);
   const filename = model.filename;
   const defaultMode = model.defaultProfileMode || "auto";
@@ -48,6 +49,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
     getModelProperties(filename).then(result => {
       if (!active) return;
       setInfo(result);
+      setBudgetInput(result.reasoningBudget > 0 ? String(result.reasoningBudget) : null);
       setDraft(result.profile || { mode: defaultMode });
       if (result.optimizing === filename) setShowOptimizer(true);
     }).catch(err => { if (active) setError(err.message); });
@@ -70,10 +72,15 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
     return () => { clearTimeout(timer); controller.abort(); };
   }, [filename, globals, draft]);
 
+  const budget = budgetInput === null ? -1 : Number(budgetInput);
+  const replyCap = globals?.responseTokenMode === "manual" ? (globals.maxTokens || 1024) : 4096;
+  const validBudget = budgetInput === null || (Number.isInteger(budget) && budget > 0 && budget <= 2147483647);
+  const budgetAvailable = preview?.supportsReasoningBudget !== false;
+  const canSave = preview && !busy && validBudget && (budget === -1 || budgetAvailable);
   const save = async load => {
     setBusy(true);
     try {
-      await saveModelProfile(filename, globals, draft);
+      await saveModelProfile(filename, globals, draft, budget);
       onSaved(load);
     } catch (err) {
       setError(err.message);
@@ -105,6 +112,28 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
     </label>
   );
   const reset = profile => { setDraft(profile); setAdvanced(false); };
+  const budgetControl = (
+    <div className="model-reasoning">
+      <div className="model-fields">
+        <label>Reasoning budget
+          <select value={budgetInput === null ? "unlimited" : "limited"} disabled={!budgetAvailable && budgetInput === null}
+            onChange={e => setBudgetInput(e.target.value === "unlimited" ? null : "512")}>
+            <option value="unlimited">Unlimited</option>
+            <option value="limited">Token limit</option>
+          </select>
+        </label>
+        {budgetInput !== null && <label>Reasoning tokens
+          <input type="number" min={1} step={1} value={budgetInput} aria-invalid={!validBudget}
+            onChange={e => setBudgetInput(e.target.value)} />
+        </label>}
+      </div>
+      {!validBudget ? <p role="alert">Enter a positive whole number of tokens.</p> :
+        !budgetAvailable ? <p className="model-hint">This backend does not support a reasoning budget.</p> :
+        <p className="model-hint">Applies to the next message after saving. Unlimited removes the separate thinking limit.
+          The reply limit still covers both thinking and the answer.</p>}
+      {validBudget && budget >= replyCap && <p className="model-hint">The reply limit is at most {replyCap.toLocaleString()} tokens. Choose a smaller budget to leave room for the answer.</p>}
+    </div>
+  );
   if (showOptimizer && info) {
     return <ModelOptimization filename={filename} globals={globals} draft={draft} preview={preview}
       info={info} onBack={async profile => {
@@ -117,12 +146,12 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
     <ModelDialog title="Model properties" subtitle={modelDisplayName(filename)}
       busy={busy} onClose={onClose} footer={<>
         <button type="button" className="model-dialog-link" disabled={!info || busy}
-          onClick={() => reset({ mode: defaultMode })}><RotateCcw size={14} />Reset</button>
+          onClick={() => { reset({ mode: defaultMode }); setBudgetInput(null); }}><RotateCcw size={14} />Reset</button>
         <button type="button" className="btn" disabled={!preview || busy} onClick={() => setShowOptimizer(true)}>
           <Gauge size={15} />Optimize
         </button>
-        <button type="button" className="btn" disabled={!preview || busy} onClick={() => save(false)}>Save</button>
-        <button type="button" className="btn btn-primary" disabled={!preview || busy} onClick={() => save(true)}>
+        <button type="button" className="btn" disabled={!canSave} onClick={() => save(false)}>Save</button>
+        <button type="button" className="btn btn-primary" disabled={!canSave} onClick={() => save(true)}>
           {info?.running ? "Save & reload" : "Save & load"}
         </button>
       </>}>
@@ -138,7 +167,10 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
           ? "Only the values you change override global settings for this model."
           : draft.mode === "auto" ? "ULS chooses the backend, GPU layers and context using your hardware and the model."
           : "Uses your current Text generation settings, including future changes."}</p>
-        {custom && <>
+        {!custom ? <details className="model-advanced">
+          <summary>Advanced</summary>
+          {budgetControl}
+        </details> : <>
           <div className="model-tabs">
             <button type="button" aria-pressed={!advanced} onClick={() => setAdvanced(false)}>Performance</button>
             <button type="button" aria-pressed={advanced} onClick={() => setAdvanced(true)}>Advanced</button>
@@ -155,6 +187,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
             {select("flashAttn", "Flash attention", switches)}
             {select("cachePrompt", "Prompt cache", switches)}
           </div> : <>
+            {budgetControl}
             <div className="model-fields">
               {select("mmap", "Memory mapping", switches)}
               {select("mlock", "Lock memory (CPU only)", switches)}
@@ -189,7 +222,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
           <button type="button" className="model-dialog-link" onClick={() => reset(info.lastWorkingProfile)}>
             Restore last working settings
           </button>}
-        {info.running && <p className="model-hint">Save applies on the next load. Reload restarts this model now.</p>}
+        {info.running && <p className="model-hint">Launch settings apply on the next load. The reasoning budget applies after Save without reloading.</p>}
       </>}
       {error && <p role="alert">{error}</p>}
     </ModelDialog>

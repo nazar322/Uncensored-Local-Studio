@@ -7,7 +7,6 @@ import {
   getLlmStats,
   getLlmStatus,
   benchmarkLlm,
-  startLlm,
   stopLlm,
   downloadBackend,
   getDownloadProgress,
@@ -319,7 +318,6 @@ function Settings({
 
   const isSD15OrCustom = activeModel ? isSD15OrCustomModel(activeModel) : false;
   const isOpenVinoNpu = constraints.backendType === "openvino-npu";
-  const supportsThinking = Boolean(llmStatus.ready && llmStatus.settings?.supportsThinking);
   const availableBackends = backendOptions?.options?.length
     ? backendOptions.options
     : [{ id: "cpu", label: "CPU", available: true }];
@@ -484,40 +482,6 @@ function Settings({
       showAlert({ title: "Benchmark Failed", message: err.message || String(err), danger: true });
     } finally {
       setBenchmarkBusy(false);
-    }
-  };
-
-  const handleThinkingToggle = async (enabled) => {
-    const nextSettings = { ...pendingTextSettings, enableThinking: enabled };
-
-    let status = null;
-    try {
-      status = await getLlmStatus();
-    } catch (_) {}
-    if (!status?.ready || !status?.settings?.model) {
-      setPendingTextSettings(nextSettings);
-      setTextSettings(nextSettings);
-      return;
-    }
-
-    const reload = await showConfirm({
-      title: enabled ? "Reload With DeepThink?" : "Reload Without DeepThink?",
-      message: "Changing DeepThink requires reloading the text model before it affects new replies. Reload now, or skip and keep the currently loaded model as-is?",
-      confirmLabel: "Reload",
-      cancelLabel: "Skip",
-    });
-    if (!reload) return;
-
-    try {
-      await startLlm(status.settings.model, nextSettings);
-      setPendingTextSettings(nextSettings);
-      setTextSettings(nextSettings);
-    } catch (err) {
-      await showAlert({
-        title: "Reload Failed",
-        message: err.message || String(err),
-        danger: true,
-      });
     }
   };
 
@@ -910,7 +874,7 @@ function Settings({
             />
           </SettingRow>
           {tokenMode === "manual" && (
-            <SettingRow title="Token limit" description="Longest reply the model may write">
+            <SettingRow title="Token limit" description="Maximum tokens for thinking and the final answer combined">
               <Slider
                 label="Token limit"
                 value={pendingTextSettings.maxTokens || 1024}
