@@ -4,7 +4,7 @@ import ModelDialog from "./ModelDialog";
 import ModelOptimization from "./ModelOptimization";
 import { getModelProperties, modelDisplayName, previewLlm, saveModelProfile } from "../services/api";
 
-const modes = { global: "Global settings", auto: "Automatic", custom: "Custom" };
+const modes = { auto: "Automatic", global: "Global settings", custom: "Custom" };
 const switches = [[true, "On"], [false, "Off"]];
 const cacheTypes = [["q4_0", "Q4_0"], ["q8_0", "Q8_0"], ["f16", "F16"]];
 
@@ -41,17 +41,18 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
   const [advanced, setAdvanced] = useState(false);
   const [showOptimizer, setShowOptimizer] = useState(false);
   const filename = model.filename;
+  const defaultMode = model.defaultProfileMode || "auto";
 
   useEffect(() => {
     let active = true;
     getModelProperties(filename).then(result => {
       if (!active) return;
       setInfo(result);
-      setDraft(result.profile || { mode: "global" });
+      setDraft(result.profile || { mode: defaultMode });
       if (result.optimizing === filename) setShowOptimizer(true);
     }).catch(err => { if (active) setError(err.message); });
     return () => { active = false; };
-  }, [filename]);
+  }, [filename, defaultMode]);
 
   useEffect(() => {
     if (!draft) return;
@@ -116,7 +117,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
     <ModelDialog title="Model properties" subtitle={modelDisplayName(filename)}
       busy={busy} onClose={onClose} footer={<>
         <button type="button" className="model-dialog-link" disabled={!info || busy}
-          onClick={() => reset({ mode: "global" })}><RotateCcw size={14} />Reset</button>
+          onClick={() => reset({ mode: defaultMode })}><RotateCcw size={14} />Reset</button>
         <button type="button" className="btn" disabled={!preview || busy} onClick={() => setShowOptimizer(true)}>
           <Gauge size={15} />Optimize
         </button>

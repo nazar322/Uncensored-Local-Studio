@@ -66,7 +66,8 @@ export function normalizeModel(model) {
     resolution: model?.resolution || "",
     isProjector: Boolean(model?.isProjector),
     partCount: model?.partCount || 1,
-    profileMode: model?.profileMode || "global",
+    profileMode: model?.profileMode || "auto",
+    defaultProfileMode: model?.defaultProfileMode || "auto",
     missingParts: model?.missingParts || [],
     // Set by the local server: where a linked-in-place file lives, whether it went missing,
     // and what the file's header says it is ("image" | "text" | "speech")

@@ -114,6 +114,29 @@ function listGgufModels(dir, names) {
   return [...groups.values()];
 }
 
+// Snapshot the installed model IDs once, before accepting imports or downloads.
+// Even an empty library needs a snapshot so later additions survive a restart.
+function loadGlobalProfileDefaults(file, dir) {
+  const read = () => {
+    const ids = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === "string")) {
+      throw new Error("Invalid list of existing model IDs.");
+    }
+    return new Set(ids);
+  };
+  if (fs.existsSync(file)) return read();
+  const installed = listGgufModels(dir, fs.readdirSync(dir).filter(name => !name.startsWith("._")))
+    .filter(model => !/mmproj/i.test(model.filename))
+    .map(model => model.filename);
+  try {
+    fs.writeFileSync(file, JSON.stringify(installed, null, 2) + "\n", { flag: "wx" });
+  } catch (err) {
+    if (err.code === "EEXIST") return read();
+    throw err;
+  }
+  return new Set(installed);
+}
+
 function ggufLoadOptions(architecture, settings, supports) {
   const { mmap, mlock, gpuLayers } = settings;
   const loadMode = supports("--load-mode");
@@ -140,5 +163,5 @@ function ggufLoadOptions(architecture, settings, supports) {
 
 module.exports = {
   ggufParts, ggufChoices, selectGgufFile, ggufSize, hasGgufHeader, inspectGguf,
-  requireGguf, listGgufModels, ggufLoadOptions,
+  requireGguf, listGgufModels, loadGlobalProfileDefaults, ggufLoadOptions,
 };

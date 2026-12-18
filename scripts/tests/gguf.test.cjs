@@ -6,7 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const {
-  ggufParts, selectGgufFile, ggufSize, requireGguf, listGgufModels, ggufLoadOptions,
+  ggufParts, selectGgufFile, ggufSize, requireGguf, listGgufModels, loadGlobalProfileDefaults, ggufLoadOptions,
 } = require("../server/gguf.cjs");
 const { ggufDownloadPlan, applyGgufMetadata, downloadGgufParts } = require("../server/gguf-download.cjs");
 
@@ -32,6 +32,39 @@ function gguf(arch) {
   };
   return Buffer.concat([header, str("general.architecture"), Buffer.from([8, 0, 0, 0]), str(arch)]);
 }
+
+test("existing text models keep global defaults across restarts, including incomplete split sets", t => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "llm-profile-defaults.json");
+  for (const name of [second, "old.gguf", "mmproj-old.gguf", "._metadata.gguf", "pending.gguf.part"]) {
+    fs.writeFileSync(path.join(dir, name), gguf("llama"));
+  }
+  const existing = loadGlobalProfileDefaults(file, dir);
+  assert.deepEqual(existing, new Set([first, "old.gguf"]));
+  fs.writeFileSync(path.join(dir, first), gguf("qwen4exp"));
+  fs.writeFileSync(path.join(dir, "new.gguf"), gguf("llama"));
+  for (const part of [first, second]) fs.writeFileSync(path.join(dir, "new-" + part), gguf("qwen4exp"));
+  const restarted = loadGlobalProfileDefaults(file, dir);
+  assert.deepEqual(restarted, existing);
+  assert(restarted.has(requireGguf(dir, second).filename));
+  assert(!restarted.has(requireGguf(dir, "new-" + second).filename));
+});
+
+test("an initially empty library keeps automatic defaults when files arrive while ULS is closed", t => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "llm-profile-defaults.json");
+  assert.equal(loadGlobalProfileDefaults(file, dir).size, 0);
+  fs.writeFileSync(path.join(dir, "new.gguf"), gguf("llama"));
+  assert.equal(loadGlobalProfileDefaults(file, dir).size, 0);
+});
+
+test("an unreadable defaults list is never replaced with the current library", t => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "llm-profile-defaults.json");
+  fs.writeFileSync(file, '"invalid"');
+  assert.throws(() => loadGlobalProfileDefaults(file, dir), /Invalid list/);
+  assert.equal(fs.readFileSync(file, "utf8"), '"invalid"');
+});
 
 test("a split model has one name and one total size, even when opened from part 2", t => {
   const dir = tempDir(t);
