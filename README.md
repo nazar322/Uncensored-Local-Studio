@@ -1,427 +1,344 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/branding/logo/mark-on-dark.svg" />
-    <img src="assets/branding/logo/mark.svg" alt="Portable AI Studio logo" width="120" height="120" />
+    <img src="assets/branding/logo/mark.svg" alt="Uncensored Local Studio logo" width="120" height="120" />
   </picture>
 </p>
 
-<h1 align="center">Portable AI Studio</h1>
+<h1 align="center">Uncensored Local Studio</h1>
 
 <p align="center">
-  <strong>A premium, zero-configuration local AI studio and offline GUI for Stable Diffusion (Image Generation), LLMs (Chat), Whisper (Speech-to-Text), and Kokoro (Text-to-Speech). Powered by hardware-accelerated GPU and NPU execution on Windows, Linux, and macOS.</strong>
+  Run GGUF chat models, generate images, transcribe audio and turn text into speech on your own computer.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Offline-100%25-green?style=for-the-badge&logo=offline" alt="100% Offline" />
-  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=for-the-badge" alt="Platforms" />
-  <img src="https://img.shields.io/badge/License-MIT-orange?style=for-the-badge" alt="License" />
+  <a href="#getting-started">Quick start</a> ·
+  <a href="#text-models">GGUF models</a> ·
+  <a href="#qwen4-on-a-gtx-1080-max-q">Qwen4 benchmarks</a> ·
+  <a href="#supported-models">Other models</a> ·
+  <a href="#updating-an-existing-installation">Updating</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#troubleshooting">Troubleshooting</a>
 </p>
 
-<p align="center">
-  🎥 <strong>Watch the Setup & Demo Video:</strong> <a href="https://youtu.be/yeFvP3SWMak">https://youtu.be/yeFvP3SWMak</a>
-</p>
+**Uncensored Local Studio (ULS)** is a fork of [Tech Jarves' Portable Local Studio](https://github.com/techjarves/Portable-Local-Studio) for Windows, Linux and Apple Silicon Macs. It runs both standard and uncensored GGUF models on consumer hardware. The weights and chat template determine how a model responds.
 
-<p align="center">
-  <a href="https://youtu.be/yeFvP3SWMak">
-    <img src="https://img.youtube.com/vi/yeFvP3SWMak/maxresdefault.jpg" alt="Uncensored AI Studio Video Tutorial" width="800" style="border-radius: 8px;" />
-  </a>
-</p>
+- **Download one quantization** and ULS collects every required GGUF part. Add a vision projector only if you need image input.
+- **Tune each model separately.** Preview memory use, choose a [context size](#context-size), adjust [reasoning](#reasoning-in-chat) or [compare launch settings](#optimize-a-text-model) on your hardware.
+- **Run Qwen4 from an SSD.** The pinned [llama.cpp `b13415` build](scripts/config/llm-backends.json) reads the Engram embedding table on demand.
+- **Work with documents.** Attach text, code or PDFs to chat. Use **PDF** to export a conversation once generation finishes.
 
----
+Inference runs locally once the runtimes and weights are installed. First-time setup, downloads, updates and optional web search use the network. Web search sends queries to DuckDuckGo.
 
-## <a id="screenshots"></a>📸 Screenshots
+## Getting started
+
+[Download the fork as a ZIP](https://github.com/nazar322/Uncensored-Local-Studio/archive/refs/heads/main.zip) and extract it to a writable folder, or clone it with Git.
+
+```sh
+git clone https://github.com/nazar322/Uncensored-Local-Studio.git
+cd Uncensored-Local-Studio
+```
+
+> [!IMPORTANT]
+> Check that ports `8080` and `10086` are free before starting. The launchers can stop existing processes on these backend ports. Set `LLM_PORT` to change the text backend port.
+
+Run the launcher from the project folder. On first launch, follow the prompts to install portable Node.js, set up the backends and build the web interface. Keep the terminal open.
+
+| Platform | Launch |
+| --- | --- |
+| Windows 10 or 11 (x64) | Double-click `windows.bat`. |
+| Linux (x86-64) | Run `chmod +x linux.sh && ./linux.sh` in a terminal. |
+| macOS (Apple Silicon) | Run `chmod +x mac.sh && ./mac.sh` in Terminal. |
+
+Open the address printed by the launcher, usually [http://localhost:1420](http://localhost:1420). See [hardware and acceleration](#hardware-and-acceleration) for Linux dependencies and optional backends.
+
+### Start your first chat
+
+1. Open **Models → Text**. Pick a model from the library, or select **Add model** and paste a public Hugging Face repository or GGUF file URL. For a pasted URL, select **Choose files**.
+2. In **Download model**, choose a **Quantization**. If the vision option appears, choose **Text only** or a matching projector. Review **Required files** and free disk space, then select **Download**.
+3. Under **On this computer**, select **Load**. Newly added models start in **Automatic** mode.
+4. Open **New chat** and send a prompt. For text extraction from PDFs, a text model is enough. Image attachments require a compatible vision model and projector.
+
+Already have the weights? Put text GGUFs in `app/llm-models/` or [link them in place](#single-and-split-gguf-files). Image checkpoints go in `app/models/`.
+
+## Text models
+
+### Single and split GGUF files
+
+A single-file quantization needs one GGUF. A split quantization needs **every numbered part**. For example, these two files make up one model in the library.
+
+```text
+app/llm-models/
+├── Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf
+└── Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf
+```
+
+- **Hugging Face** — a link to any numbered part selects the whole set from one repository revision. On retry, ULS checks file sizes and SHA-256 hashes when available and reuses completed parts.
+- **Local files** — keep all parts together with their original names. In **Add model → Use a file where it is**, select any part. For **Import a copy**, select every part. ULS opens the first file with llama.cpp and blocks loading if any part is missing.
+- **Vision** — a matching `mmproj` file is optional for text chat. You can add it later and reload the model to enable image input.
+
+### Per-model launch settings
+
+Open **Models → Text → ⋯ → Model properties** next to an installed model. Chat and Models use the same profile. All parts of a split GGUF share one profile, keyed by the first filename.
+
+| Mode | How it works |
+| --- | --- |
+| **Automatic** | Default for new models. ULS picks a backend and context size based on the model and hardware, and lets llama.cpp fit GPU layers to available VRAM. |
+| **Global settings** | Follows **Settings → Text generation**. Existing models keep this default on upgrade. Saved profiles take precedence. |
+| **Custom** | Overrides the fields you change for this model. Unset fields inherit global values. |
+
+**Preview launch command** shows the planned command. Open properties after loading to compare it with **Currently running command** if the backend or port changed.
+
+- **Save** applies launch settings the next time you load the model. **Save & load** or **Save & reload** applies them immediately.
+- **Restore last working settings** brings back the last successful launch profile. **Reset** restores the model's default mode and clears the reasoning limit. Save to keep either change.
+- **Custom → Advanced → Additional llama.cpp arguments** accepts flags listed under **Supported arguments**. For example, `--fit-target 1024` asks llama.cpp to leave 1,024 MiB of GPU memory free when fitting. Separate flags with spaces or line breaks. ULS validates the values and manages model paths, networking and flags with dedicated controls.
+
+### Context size
+
+The context window holds the prompt, conversation history, attachments, thinking and final answer. In **Settings → Text generation → Context size**, choose **Auto**, a preset (**8K**, **16K**, **32K**, **64K**, **128K**, **256K**, **512K** or **1M**) or **Custom** for any whole number from 512 to 1,048,576 tokens.
+
+**Estimate for** previews the global settings for an installed model without loading it or changing its profile. Check the planned length, the model's native limit, the estimated KV cache and any memory warnings. A large window can fit in memory and still take minutes to fill.
+
+To override the window for one model, open **Model properties → Custom → Performance**. **Use global** follows future global changes. **Auto** calculates a window for this model even if the global value is fixed. Models in **Automatic** mode already choose their own window.
+
+<details>
+<summary>How Auto estimates memory and how to inspect the launch API</summary>
+
+ULS reads the training context from GGUF metadata and estimates memory for the weights, selected vision projector, key and value caches at their respective precisions, and recurrent state. For Qwen4, the estimate includes the indexer cache and discounts the Engram tensor only when on-demand reads are enabled.
+
+ULS reserves 1,536 MiB of available RAM and a default GPU margin of 1,024 MiB, then leaves 25% of the remaining cache budget for runtime variation. Previews of a loaded model reuse the pre-load memory reading. Missing context or cache metadata limits Auto to at most 4,096 tokens.
+
+The launch API accepts `contextSize` of `0` (Auto) or 512–1,048,576 in global settings and Custom overrides. `POST /api/llm/preview` returns `effective.contextPlan` with the requested, native, automatic and planned lengths, memory estimates in bytes and warnings. After loading, `GET /api/llm/status` reports the backend's per-slot length in `settings.contextSize` when available.
+
+</details>
+
+### Reasoning in chat
+
+Use **Think** beside the message box to set the effort for the next message. ULS remembers the choice per model on this device. The loaded chat template determines the options. Qwen4 offers **Off**, **Low**, **High** and **XHigh**. Other templates may offer **Off** and **On**, or hide the control entirely.
+
+**Model properties → Advanced → Reasoning budget** defaults to **Unlimited** in every launch mode. To limit the tokens a model spends thinking, select **Token limit**, enter a positive whole number and **Save**. The change applies to the next message without a reload. **Off** skips thinking.
+
+Thinking and the final answer share the context window and **Settings → Text generation → Max response tokens**. If a model runs out of space before it answers, reduce the effort or set a smaller thinking budget.
+
+### Optimize a text model
+
+Select **Model properties → Optimize → Run tests** to compare the current profile with up to five alternatives. Finish active downloads and generation first. Keep other workloads steady for a few minutes. If the model is loaded, ULS pauses chat and restores the previous launch settings after the test or cancellation.
+
+The optimizer uses a built-in prompt and holds the backend and context size constant. It varies CPU threads, batch sizes, GPU placement and KV cache precision. Expand a row to inspect settings and sampled peak memory use. A dash means GPU readings were unavailable.
+
+**Review settings** copies the recommendation, including its tested context size, to a Custom draft. Choose **Save** or **Save & load** to apply it. Cancelling preserves the previous recommendation and profile.
+
+<details>
+<summary>How the optimizer picks a configuration</summary>
+
+Each launch includes a warm-up and two timed samples with prompt reuse disabled. ULS measures processing and generation in tokens per second and ranks configurations by median inference time, excluding startup and warm-up. It repeats the best alternative and the baseline on fresh launches. A working baseline is retained unless the alternative saves at least 3% both overall and on the repeat. Failed, incomplete or cached samples and runs with less than 256 MiB of observed memory headroom are excluded.
+
+The short test measures speed. Check quality and memory again with your own prompts, especially after lowering KV cache precision or increasing the context size.
+
+</details>
+
+## Qwen4 on a GTX 1080 Max-Q
+
+For Qwen4 models with the `qwen4exp` architecture, keep the GGUF parts together on a local SSD. With memory mapping enabled, llama.cpp can read the large Engram embedding table on demand. The remaining weights, attention cache and working buffers still need RAM and VRAM.
+
+**Start with 32K for text chat on a similar laptop.** Free RAM dipped below 300 MiB in both the 32K and 64K runs. Try 8K or 16K if other apps need room. Auto suggested 128K based on available memory. The full 128K test remains incomplete.
+
+### Reference profile
+
+We tested AtomicChat `Qwen4-35B-A3B-Uncensored-AD-IQ2_XS` (two GGUF files, 22.57 GiB) on Windows 10 Pro, an Intel Core i7-7700HQ, 16 GiB RAM, a GTX 1080 Max-Q with 8 GiB VRAM and a Samsung 980 SSD. The test used [ULS 03d1a46](https://github.com/nazar322/Uncensored-Local-Studio/commit/03d1a46958c5efad56ddef2bc2a741165f24747e) and llama.cpp `b13415` with CUDA.
+
+Choose **Text only** when adding the model. Then open **Models → Text → ⋯ → Model properties → Custom**.
+
+| Where | Setting | Value |
+| --- | --- | --- |
+| Performance | Backend / GPU layers | CUDA / `-1` (Auto) |
+| Performance | Context size / CPU threads | 32K (64K for the second run) / 6 |
+| Performance | Batch size / Micro batch size | 512 / 512 |
+| Performance | Key cache / Value cache | Q8_0 / Q8_0 |
+| Performance | Flash attention / Prompt cache | On / On |
+| Advanced | Memory mapping / Lock memory | On / Off |
+| Advanced | Engram loading | On demand from disk |
+| Advanced | Additional llama.cpp arguments | Leave empty |
+| Advanced | Reasoning budget | Unlimited |
+| Chat | Think | Off for the benchmark |
+
+`IQ2_XS` describes the model weights. `Q8_0` here applies to the key and value caches. For the standard Unsloth `Qwen4-35B-A3B-UD-IQ2_XS` build, use the profile as a starting point and check the estimate again. We have no performance measurements for that build or its optional vision projector.
+
+### Long-context results
+
+| Window | Input tokens | Prompt (tok/s) | First token | Generation (tok/s) | KV + index | Peak VRAM | Min. free RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32K | 32,257 | 221.62 | 2m 26s | 14.10 | 425 MiB | 6,677 MiB | 293 MiB |
+| 64K | 65,024 | 169.93 | 6m 23s | 11.35 | 850 MiB | 7,304 MiB | 224 MiB |
+
+Both runs retrieved all three codes placed near the start, middle and end of a synthetic log. **128K** allocated a 1,700 MiB cache and passed a short check. The long request was stopped after 50,189 of 130,559 input tokens, before generation began.
+
+<details>
+<summary>Test method and limits</summary>
+
+For each window, we launched a fresh `llama-server` with ULS settings and one slot, then sent a short control request followed by a long request. We sent requests directly to the server with prompt reuse disabled, reasoning off, temperature zero, seed 63 and a 96-token reply limit. The table shows one completed long request per size. Each reply used 63 tokens.
+
+Time to first token starts at request submission and excludes model loading. RAM and VRAM figures are sampled across the system. Recurrent state used about 63 MiB in addition to the reported cache. These results describe retrieval from an almost full window. Short conversations, reasoning tasks and image input can behave differently.
+
+</details>
+
+## Supported models
+
+ULS keeps one text or image model active at a time to limit memory use. Unload the current model before switching to another.
+
+| Workspace | Engine and files | Model folder |
+| --- | --- | --- |
+| Chat | [llama.cpp](https://github.com/ggml-org/llama.cpp) · [single or split GGUF](#single-and-split-gguf-files), optional vision projector | `app/llm-models/` |
+| Images | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) · SD 1.5 and SDXL checkpoints (`.safetensors` or `.ckpt`), limited support for complete single-file GGUF checkpoints | `app/models/` |
+| Transcribe | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) · Whisper GGML `.bin` files | `app/speech-models/` |
+| Voice | Kokoro · manifests and assets installed through the model manager | `app/tts-models/` |
+
+Use **Models → Image** for image checkpoints. SD 1.5 is a good starting point on machines with limited RAM or VRAM. SDXL generally needs more memory. On compatible hardware, setup also supports OpenVINO image model folders in `app/openvino-models/` and Core ML on Apple Silicon.
+
+The image loader expects a complete checkpoint. Multi-component workflows such as Flux, HiDream, Hunyuan, Wan, Qwen Image and Z-Image are unsupported. LoRAs, ControlNet, VAEs, text encoders and diffusion-only weights cannot be loaded as standalone checkpoints.
+
+<details>
+<summary>Example image models in the library</summary>
+
+| Library entry | Filename or repository | Type | Approx. size | Use case |
+| :--- | :--- | :--- | :--- | :--- |
+| Juggernaut XL v9 Lightning | `Juggernaut_RunDiffusionPhoto2_Lightning_4Steps.safetensors` | SDXL | 7.1 GB | Photorealistic images in 4–8 steps. |
+| DreamShaper XL Lightning | `DreamShaperXL_Lightning.safetensors` | SDXL | 6.9 GB | General SDXL images, fantasy, renders, and illustration. |
+| DreamShaper 8 | `DreamShaper_8_pruned.safetensors` | SD 1.5 | 2.1 GB | Faster, lower-memory image generation. |
+| CyberRealistic V8 | `CyberRealistic_V8_FP16.safetensors` | SD 1.5 | 2.1 GB | Realistic images on lower-memory systems. |
+| ReV Animated v1.2.2 | `rev-animated-v1-2-2.safetensors` | SD 1.5 | 5.5 GB | Stylized images and anime. |
+| LCM DreamShaper v7 FP16 | `OpenVINO/LCM_Dreamshaper_v7-fp16-ov` | OpenVINO | 2.0 GB | Intel Core Ultra NPU test model. |
+
+</details>
+
+## Hardware and acceleration
+
+Setup selects backends according to the platform and detected hardware. For text models, check **Model properties → Custom → Performance → Backend** to see the installed options.
+
+| Platform | Text generation | Image generation |
+| --- | --- | --- |
+| Windows x64 | CUDA 12.4, HIP, SYCL, Vulkan, CPU | CUDA 12.8, Vulkan, CPU, optional OpenVINO |
+| Linux x86-64 | CUDA 12.8, ROCm, SYCL, Vulkan, CPU | CUDA, ROCm, Vulkan, CPU, optional OpenVINO |
+| macOS on Apple Silicon | Metal, CPU | Metal, CPU, optional Core ML |
+
+On Linux, prebuilt image backends require `glibc 2.38+`, `GLIBCXX_3.4.32+` and `libgomp.so.1`. Vulkan also needs `libvulkan.so.1` and a working GPU driver. Setup reports missing dependencies.
+
+- **NVIDIA** — follow the CUDA prompt during Linux image backend setup.
+- **AMD** — run `./linux.sh --max-perf` on first setup to request the ROCm image backend.
+- **Intel Core Ultra** — run `./linux.sh --setup-openvino` for the image NPU runtime. This requires the Intel Linux NPU driver, kernel 6.6+, `/dev/accel/accel0` and Python 3 with `venv`.
+
+## Updating an existing installation
+
+Stop the studio before updating. For a Git checkout, run `git pull --ff-only` from the project folder. The launchers check the installed llama.cpp version against the pinned release. If an update changes the web interface, rerun setup to rebuild `app/dist/` before restarting the launcher.
+
+| Platform | Setup command from the project folder |
+| --- | --- |
+| Windows (PowerShell) | `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup\setup.ps1` |
+| Linux or macOS | `bash scripts/setup/setup.sh` |
+
+### Local files
+
+Keep the [model folders](#supported-models) and the user data you need when moving installations. Files linked in place stay at their original paths.
+
+| Path | Contents |
+| --- | --- |
+| `app/chat-history/` | Saved conversations |
+| `app/config/llm-model-settings.json` | Per-model profiles and last working settings |
+| `app/config/llm-profile-defaults.json` | Models that inherited global settings at upgrade |
+| `app/config/llm-benchmarks.json` | Local optimization results |
+| `app/outputs/` and `app/tts-outputs/` | Generated images, metadata and voice output |
+| `app/frontend/` and `app/dist/` | React source and the built web interface |
+| `app/tools/`, `app/backend/`, `app/llm-backend/`, `app/speech-backend/`, `app/tts-runtime/` | Portable tools, engines and runtimes |
+| `scripts/` | Setup, server, workers, configuration, build and reset scripts |
+
+## Troubleshooting
+
+<details>
+<summary>A text model fails to load or runs out of memory</summary>
+
+Check that all numbered parts are present in the same folder. Inspect the terminal and **Model properties → Preview launch command**. For Qwen4, check that the preview shows **Engram on demand**. Try a smaller context, automatic GPU layers and text-only input. If an earlier profile worked, choose **Restore last working settings** and save.
+
+</details>
+
+<details>
+<summary>The interface still looks old after updating</summary>
+
+The launcher serves `app/dist/`. Follow the [update instructions](#updating-an-existing-installation), restart the launcher and refresh the browser tab at the address printed in the terminal.
+
+</details>
+
+<details>
+<summary>Windows reports a missing DLL or an illegal instruction</summary>
+
+- `3221225781` (`0xC0000135`) indicates a missing DLL. Rerun [Windows setup](scripts/setup/setup.ps1) to restore runtime files. If needed, install the [Microsoft Visual C++ Redistributable for x64](https://aka.ms/vc14/vc_redist.x64.exe) or update your NVIDIA driver.
+- `3221225501` (`0xC000001D`) indicates an illegal CPU instruction. For older image backends, rerun setup to replace machine-specific binaries with builds that detect CPU features at runtime.
+
+</details>
+
+<details>
+<summary>Linux reports a missing library or uses the wrong GPU</summary>
+
+For `GLIBC_2.38 not found`, check the [Linux prerequisites](#hardware-and-acceleration). On a dual-GPU system, check the indices in `vulkaninfo --summary` and set the image device explicitly, for example `SD_VULKAN_DEVICE=vulkan1 ./linux.sh`. If ROCm fails to initialize, check the host driver and try Vulkan.
+
+</details>
+
+<details>
+<summary>Can I open the studio from another device?</summary>
+
+The UI binds to `127.0.0.1` by default and has no login. Setting `UAIS_HOST=0.0.0.0` allows anyone who can reach the port to use the studio. Keep the default unless you intend to share access on a trusted network.
+
+</details>
+
+<details>
+<summary>Setup or generation keeps failing</summary>
+
+Read the first error in the launch terminal. Check memory, drivers and libraries before resetting the installation. If the installation is damaged, stop the studio, back up your data and run [reset.ps1](scripts/reset/reset.ps1) on Windows or [reset.sh](scripts/reset/reset.sh) on Linux or macOS. Reset removes portable tools, backends, frontend dependencies and build output. It preserves the model and output folders. Run the launcher again to reinstall dependencies.
+
+</details>
+
+## Building from source
+
+The launchers build the web interface during setup. To build the **image backend** locally on Linux or macOS, run the [stable-diffusion.cpp build helper](scripts/build/build_from_source.sh) from the project folder.
+
+```sh
+bash scripts/build/build_from_source.sh
+```
+
+The helper replaces local changes in its build directory when it checks out a pinned revision in `app/tools/build-sd/` and copies the binaries into `app/backend/`. It requires Git, CMake, a build tool and a C++17 compiler. The Linux script builds CPU, attempts Vulkan and then builds CUDA. Install the Vulkan SDK and `glslc` for Vulkan, and the CUDA toolkit with `nvcc` for the CUDA step. On Apple Silicon it builds Metal using the Xcode Command Line Tools.
+
+## Screenshots
 
 <p align="center">
   <img src="docs/screenshots/chat.jpg" alt="Offline chat with a local LLM" width="900" />
   <br />
-  <sub><strong>Chat</strong> with local LLMs, fully offline</sub>
+  <sub><strong>Chat</strong> with a local language model</sub>
 </p>
 
 <table>
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/images.jpg" alt="Image generation with Stable Diffusion" />
-      <br /><sub><strong>Images:</strong> Stable Diffusion generation and gallery</sub>
+      <br /><sub><strong>Images</strong> · Stable Diffusion generation and gallery</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/transcribe.jpg" alt="Speech to text with Whisper" />
-      <br /><sub><strong>Transcribe:</strong> speech to text with Whisper</sub>
+      <br /><sub><strong>Transcribe</strong> · speech to text with Whisper</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/voice.jpg" alt="Text to speech with Kokoro" />
-      <br /><sub><strong>Voice:</strong> natural text to speech with Kokoro</sub>
+      <br /><sub><strong>Voice</strong> · natural text to speech with Kokoro</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/models.jpg" alt="Built-in model manager" />
-      <br /><sub><strong>Models:</strong> browse and download models in one click</sub>
+      <br /><sub><strong>Models</strong> · browse and download models</sub>
     </td>
   </tr>
 </table>
 
----
+The [original setup video](https://youtu.be/yeFvP3SWMak) covers the upstream project. The screenshots and video may differ from this fork's current controls.
 
+## License
 
-## 📖 Table of Contents
-* [Screenshots](#screenshots)
-* [What is Portable AI Studio?](#what-is-uncensored-ai-studio)
-* [Key Features](#key-features)
-* [Workspace & Engine Architecture](#workspace-architecture)
-* [Supported Models](#supported-models)
-* [Folder Architecture](#folder-architecture)
-* [Getting Started](#getting-started)
-  * [Windows Setup](#windows-setup)
-  * [Linux Setup](#linux-setup)
-  * [macOS Setup](#macos-setup)
-* [Hardware Compatibility & Acceleration](#hardware-compatibility-acceleration)
-* [Troubleshooting & FAQ](#troubleshooting-faq)
-* [Building From Source](#building-from-source)
-* [Licensing](#licensing)
-
----
-
-## <a id="what-is-uncensored-ai-studio"></a>📖 What is Portable AI Studio?
-
-**Portable AI Studio** is a completely offline, zero-setup, self-contained AI studio for Windows, Linux, and macOS. Unlike cloud-based AI systems, it runs entirely on your own hardware with no censorship, tracking, subscriptions, or login requirements.
-
-It unifies four major local AI capabilities into one high-performance desktop interface:
-1. **🎨 Image Generation (Stable Diffusion):** Generate and edit high-quality images offline using `.safetensors`, `.gguf`, or `.ckpt` model weights.
-2. **💬 Text Chat (LLMs):** Converse privately with open-source language models (GGUF format) powered by official, high-performance `llama.cpp` backends.
-3. **🎙️ Speech-to-Text (Whisper):** Transcribe voice recordings and speech to text in real-time with an integrated `whisper.cpp` engine.
-4. **🗣️ Text-to-Speech (Kokoro TTS):** Convert text outputs into highly natural, lifelike vocal audio offline using the `Kokoro-82M` ONNX model.
-
----
-
-## <a id="key-features"></a>🌟 Key Features
-
-*   **100% Offline & Private:** Run inferences locally. No internet, telemetry, cloud logging, or API keys required.
-*   **Zero-Install Portability:** Entire runtime (Node.js, models, GPU backends) is self-contained. Zero global system environment changes.
-*   **Auto-Configured Acceleration:** Auto-detects hardware specs to load CUDA (Nvidia), ROCm (AMD), Vulkan (Intel/AMD/NVIDIA), Metal (macOS), or OpenVINO (Intel NPU) backends.
-*   **Integrated Model Manager:** Paste Hugging Face URLs to download weights directly, or drag-and-drop local weights to import them.
-*   **Live Performance Monitor:** Track CPU, RAM, GPU, and VRAM utilization in real-time directly inside the web UI.
-*   **Local Output Gallery:** Saves generated images side-by-side with prompt parameters and metadata JSON files.
-
----
-
-## <a id="workspace-architecture"></a>⚙️ Workspace & Engine Architecture
-
-To avoid exhausting system RAM or VRAM, text and image engines are mutually exclusive by default. You can switch between workspaces inside the UI:
-
-*   **Image Generation Workspace:** Uses a dedicated `stable-diffusion.cpp` backend node. Model weights are stored in `app/models/`.
-*   **Text Chat Workspace:** Uses a portable `llama.cpp` server backend. Model weights (.gguf) are stored in `app/llm-models/`. A small Qwen2.5 Coder starter model can be downloaded directly from the Text Chat panel.
-*   **Speech Worker (Whisper):** Runs a localized `whisper-cli` process to convert your vocal input to text.
-*   **Audio Output (Kokoro TTS):** Utilizes `kokoro-js` locally on the server side to read responses in natural voices.
-
----
-
-## <a id="supported-models"></a>Supported Models
-
-The app is designed around single-file local models that can be loaded directly by the bundled backend engines.
-
-### Image generation
-
-| Model type | Supported | Put files in | Notes |
-| :--- | :--- | :--- | :--- |
-| Stable Diffusion 1.5 checkpoints | Yes | `app/models/` | Best compatibility. Use `.safetensors` or `.ckpt` files. |
-| SDXL checkpoints | Yes | `app/models/` | Supported as single-file checkpoints. Requires more RAM/VRAM than SD 1.5. |
-| Single-file SD/SDXL GGUF checkpoints | Limited | `app/models/` | Only complete single-file checkpoints are supported. |
-| OpenVINO image model folders | Intel NPU only | `app/openvino-models/` | Download from the Model Manager after running the OpenVINO setup. |
-| CoreML image models | Apple Silicon only | `app/models/` | Requires macOS on Apple Silicon and the CoreML setup path. |
-| Flux, HiDream, Hunyuan, Wan, Qwen Image, Z-Image workflows | No | N/A | These usually require separate diffusion, VAE, and text encoder files and are not one-click checkpoint loads in this app. |
-| LoRA, ControlNet, VAE-only, text-encoder-only, or diffusion-only files | No | N/A | Companion files are not loaded as standalone image models. |
-
-Known-good image models available from the Model Manager:
-
-| Name | Filename | Type | Approx. size | Recommended use |
-| :--- | :--- | :--- | :--- | :--- |
-| Juggernaut XL v9 Lightning | `Juggernaut_RunDiffusionPhoto2_Lightning_4Steps.safetensors` | SDXL | 7.1 GB | High-quality photorealism on mid/high tier machines. |
-| DreamShaper XL Lightning | `DreamShaperXL_Lightning.safetensors` | SDXL | 6.9 GB | General SDXL images, fantasy, renders, and illustration. |
-| DreamShaper 8 | `DreamShaper_8_pruned.safetensors` | SD 1.5 | 2.1 GB | Faster, lower-memory image generation. |
-| CyberRealistic V8 | `CyberRealistic_V8_FP16.safetensors` | SD 1.5 | 2.0 GB | Realistic SD 1.5 images and lower-memory systems. |
-| Rev Animated | `rev-animated-v1-2-2.safetensors` | SD 1.5 | 2.0 GB | Stylized/anime SD 1.5 images. |
-| LCM DreamShaper OpenVINO | `OpenVINO/LCM_Dreamshaper_v7-fp16-ov` | OpenVINO | 2.7 GB | Intel Core Ultra NPU test model. |
-
-### Text, speech, and TTS
-
-| Workspace | Supported model files | Put files in | Notes |
-| :--- | :--- | :--- | :--- |
-| Text Chat | `.gguf` llama.cpp models | `app/llm-models/` | Single files and numbered GGUF sets are supported. Vision models may also require a matching `mmproj` file. |
-| Speech-to-Text | whisper.cpp `.bin` models | `app/speech-models/` | Use Whisper GGML/whisper.cpp model files. |
-| Text-to-Speech | Kokoro `.json` manifests and model assets | `app/tts-models/` / `app/tts-runtime/` | Use the built-in Kokoro setup and Model Manager entries. |
-
-#### Split GGUF and Qwen4 Engram
-
-Keep all parts of one quantization together, with their original names such as `model-00001-of-00002.gguf` and `model-00002-of-00002.gguf`. ULS lists the set once and opens the first part with llama.cpp. Missing parts block loading.
-
-In **Models → Text → Add model**, paste a public Hugging Face repository or GGUF file link. Links to a numbered part preselect its full set. You can also open the download options on a library card. Choose a quantization, review its required files and available disk space, and select an optional vision projector for image input. **Text only** skips the projector. These choices apply to the next model load.
-
-Each selection pins one repository revision. Retrying reuses completed parts after checking their sizes and SHA-256 hashes when available. To use local files, link any part in place or select every part when importing a copy.
-
-For Qwen4 models with the `qwen4exp` architecture, keep memory mapping enabled and store the GGUF files on a local SSD. With llama.cpp b13415, ULS enables on-demand reads of the Engram embedding table from the GGUF files. The rest of the model still needs RAM and GPU memory. Leave GPU layers on Auto to let llama.cpp fit the model to available VRAM.
-
-#### Per-model launch settings
-
-Open **Models → Text → ⋯ → Model properties** beside an installed model. Chat and Models use the same profile, saved locally in `app/config/llm-model-settings.json`. Split models share a single profile identified by their first file.
-
-| Mode | How launch settings are chosen |
-| :--- | :--- |
-| Automatic | Default for newly added models. Uses hardware-based defaults, automatic GPU fitting and automatic context selection. |
-| Global settings | Follows **Settings → Text generation**. Models already installed at upgrade keep this default. |
-| Custom | Overrides selected values for this model. Blank fields inherit global values. |
-
-At the first launch after the update, ULS records existing model filenames in `app/config/llm-profile-defaults.json`. Saved profiles always take precedence. Later downloads, imports, linked files and models copied into the library start in **Automatic** mode. Optimization runs only when requested.
-
-Under **Custom → Advanced**, check **Supported arguments** for the installed backend. For example, `--fit-target 1024` reserves a target of 1024 MiB of free GPU memory when fitting. Separate flags with spaces or new lines. ULS validates supported tuning flags and their values. It manages paths, networking, and the settings that have dedicated controls.
-
-**Preview launch command** shows the first planned launch. A busy port or backend fallback can change the command. Open properties while the model is loaded to see the actual command. **Save** applies launch settings at the next load. **Save & load** starts the model immediately. **Reset** returns to the model's original default mode and clears the reasoning limit. **Restore last working settings** retrieves a snapshot after a successful launch. Save to keep either change.
-
-#### Context planning
-
-Open **Settings → Text generation → Context size** to choose **Auto**, a preset from **8K** to **1M** (8,192 to 1,048,576 tokens, doubling at each step), or **Custom** for any whole number from 512 to 1,048,576. The context covers the prompt, history, thinking and answer. The reply limit is separate.
-
-**Estimate for** previews the current global settings for an installed text model without loading it or changing its profile. The preview shows the planned length, native limit, estimated KV cache and any recurrent state. It flags requests above the native limit or estimated memory budget and shows when llama.cpp rounds up the allocation.
-
-To set the context for one model, open **Models → Text → ⋯ → Model properties → Custom → Performance**. **Use global** follows future changes to the global context. **Auto** lets ULS choose a length for this model even when the global length is fixed. Models with an **Automatic** launch profile already choose their own context.
-
-With **Automatic** or a context size of `0`, ULS reads the GGUF training context and estimates the memory needed by the model, the selected vision projector and the attention cache. The estimate accounts for K and V precision separately. For Qwen4 it includes the indexer cache and recurrent state, and discounts the Engram tensor only when on-demand reads are enabled.
-
-Auto uses available RAM and dedicated GPU memory. It reserves 1,536 MiB of RAM, a GPU margin of 1,024 MiB by default, and leaves 25% of the remaining cache budget for runtime variation. A preview of the loaded model reuses the pre-load memory reading to avoid counting its weights twice. Missing context or cache metadata limits Auto to at most 4,096 tokens. The suggested size is an estimate. A model's training context can be much larger than the available memory allows.
-
-The launch API accepts `contextSize` values of `0` or 512–1,048,576 tokens in global settings and Custom overrides. `POST /api/llm/preview` returns `effective.contextPlan` with the requested, native, automatic and planned lengths, memory estimates in bytes and warnings. After loading, `GET /api/llm/status` reports the backend's per-slot length in `settings.contextSize` when available.
-
-#### Reasoning in chat
-
-After loading a text model, use **Think** beside the message box to choose the reasoning level for the next message. ULS remembers the selection for each model on this device. The menu follows the loaded chat template. Qwen4 offers **Off**, **Low**, **High** and **XHigh**. A model with a simple thinking switch offers **Off** and **On**. If the template has no controls, the menu stays hidden.
-
-Open **Models → Text → ⋯ → Model properties → Advanced → Reasoning budget** in any launch mode. **Unlimited** is the default. To limit how many tokens the model can spend thinking, choose **Token limit**, enter a positive whole number and select **Save**. The change applies to the next message without reloading the model. **Off** skips thinking regardless of the budget.
-
-The context window and **Settings → Text generation → Max response tokens** still limit the combined length of thinking and the final answer. If the model runs out of space before answering, try a smaller reasoning budget or a lower effort.
-
-#### Optimize a text model
-
-In **Models → Text → ⋯ → Model properties**, select **Optimize → Run tests**. Allow several minutes and keep the machine's workload steady. Finish any active generation or download first. If this model is already loaded, ULS pauses chat and reloads it with the previous settings when the test finishes or is cancelled.
-
-ULS tests the current settings and up to five alternatives on the same backend at the same context size. It varies CPU threads, batch and micro-batch sizes, GPU placement and KV cache precision. Qwen4 trials can use on-demand Engram reads with memory mapping. Only a built-in prompt is sent to the local server.
-
-Each launch includes a warm-up and two timed samples with prompt reuse disabled. ULS measures processing and generation in tokens per second and ranks configurations by median inference time, excluding startup and warm-up. It repeats the best alternative and the baseline on fresh launches. A working baseline is retained unless the alternative saves at least 3% both overall and on the repeat. Failed, incomplete or cached samples and runs with less than 256 MiB of observed memory headroom are excluded.
-
-Expand a row to see the settings and sampled peak memory use across the system. A dash means the GPU reading is unavailable. Short benchmarks do not measure answer quality or guarantee that longer chats will fit. Lower KV cache precision can affect quality.
-
-The last successful recommendation is stored locally with the model. **Review settings** copies the measured configuration, including the tested context size, to a Custom draft. Choose **Save** or **Save & load** to apply it. Cancelling a test preserves the previous recommendation and launch profile.
-
-> [!NOTE]
-> Linux release binaries are built for Ubuntu 24.04-era systems and require `glibc 2.38+` plus `GLIBCXX_3.4.32+`. On older Ubuntu/Debian VMs, a model such as CyberRealistic may be valid but the backend can still fail before loading it. Upgrade the VM OS or build the backend from source.
-
----
-
-## <a id="folder-architecture"></a>📁 Folder Architecture
-
-```
-Portable-AI-Studio/
-├── windows.bat                # Windows Launcher (Double-click entrypoint)
-├── linux.sh                   # Linux Launcher (Terminal entrypoint)
-├── mac.sh                     # macOS Launcher (Terminal entrypoint)
-├── LICENSE                    # MIT Open Source License
-├── .gitignore                 # Excludes models and output images from version control
-├── README.md                  # Detailed system documentation
-├── scripts/
-│   ├── setup/                 # Platform setup and backend installers
-│   ├── reset/                 # Clean install & environment repair
-│   ├── server/                # UI web server and backend lifecycle manager
-│   ├── workers/               # Local worker processes
-│   ├── build/                 # Optional source build helpers
-│   └── config/                # Runtime configuration catalogs
-└── app/
-    ├── frontend/              # UI source code (Vite + React)
-    ├── models/                # Place image weights here (.safetensors, .gguf, .ckpt)
-    ├── llm-models/            # Place text GGUF weights here
-    └── outputs/               # Saved images and parameters metadata
-```
-
----
-
-## <a id="getting-started"></a>🚀 Getting Started
-
-Ensure you have a modern web browser installed. Follow the quick guide below for your platform:
-
-### Windows Setup
-
-1. **Launch:** Double-click **`windows.bat`**.
-   > [!NOTE]
-   > On the first run, the script will automatically download a portable Node.js runtime and configure pre-compiled GPU/CPU backend binaries.
-2. **Add Models:** Drop `.safetensors`, `.gguf`, or `.ckpt` weights into `app/models/` (or download them via the **Model Manager** tab in the UI).
-3. **Generate:** Open `http://localhost:1420` in your browser, select your model, and write a prompt.
-
-### Linux Setup
-
-1. **Make executable:** Open a terminal in the project folder and make the script executable:
-   ```bash
-   chmod +x linux.sh
-   ```
-2. **Launch:** Run **`./linux.sh`**.
-   - **NVIDIA GPU Users:** You will be prompted to set up the high-performance **CUDA** backend (downloads prebuilt or automatically compiles from source as a fallback).
-   - **AMD Radeon Performance:** Run with **`./linux.sh --max-perf`** to add the ROCm backend (~1.3 GB download).
-   - **Intel Core Ultra NPU:** Run with **`./linux.sh --setup-openvino`** to configure Intel NPU support (requires Intel Linux NPU driver).
-3. **Add Models:** Drop your weights into `app/models/` or download them via the **Model Manager** tab.
-4. **Generate:** Open `http://localhost:1420` in your browser.
-
-### macOS Setup
-
-1. **Make executable:** Open a terminal in the project folder and make the script executable:
-   ```bash
-   chmod +x mac.sh
-   ```
-2. **Launch:** Run **`./mac.sh`**.
-   > [!IMPORTANT]
-   > The prebuilt macOS backend is optimized for **Apple Silicon (M1 or newer)** and uses **Metal** GPU acceleration. *(macOS Intel hardware is completely unsupported)*.
-3. **Add Models:** Drop your weights into `app/models/` or download them via the **Model Manager** tab.
-4. **Generate:** Open `http://localhost:1420` in your browser.
-
----
-
-## <a id="hardware-compatibility-acceleration"></a>🖥️ Hardware Compatibility & Acceleration
-
-### Windows
-
-| GPU Vendor | Tech | Status | Notes |
-| :--- | :--- | :--- | :--- |
-| **Nvidia** | CUDA | ✅ Native | Maps `sd-cuda.exe` with Nvidia SDK 12 optimizations. |
-| **AMD Radeon** | Vulkan | ✅ Native | Maps `sd-vulkan.exe` with Vulkan API acceleration. |
-| **Intel Arc** | Vulkan | ✅ Native | Maps `sd-vulkan.exe` for Intel hardware. |
-| **Integrated / None** | CPU | ⚠️ Fallback | Runs on logical CPU threads (slow). |
-
-### Linux
-
-| GPU Vendor | Primary | Fallback | Notes |
-| :--- | :--- | :--- | :--- |
-| **NVIDIA** | CUDA / Vulkan | Vulkan / CPU | Auto-detects NVIDIA. Prompt-driven CUDA setup downloads prebuilt or compiles from source. Falls back to Vulkan for GTX. |
-| **AMD Radeon** | ROCm | Vulkan | ROCm provides best AMD performance when host ROCm drivers are available. |
-| **Intel Arc / integrated** | Vulkan | CPU | Cross-vendor Vulkan support. |
-| **Intel Core Ultra NPU** | OpenVINO NPU | CPU | Requires the Intel Linux NPU driver, kernel 6.6+, Python 3, and `./linux.sh --setup-openvino`. |
-| **Integrated / None** | CPU | — | Runs on logical CPU threads (slow). |
-
-### macOS
-
-| Hardware | Primary | Fallback | Notes |
-| :--- | :--- | :--- | :--- |
-| **Apple Silicon (M1 or newer)** | Metal | CPU | Uses the official Darwin arm64 stable-diffusion.cpp backend. |
-
-> [!IMPORTANT]
-> **System Requirements & Notes:**
-> - **64-bit Windows 10 or Windows 11** is required for the portable Node.js 22 runtime used by the Windows launcher.
-> - **glibc 2.38 or newer** is required for the prebuilt Linux backends (Ubuntu 24.04, Fedora 40+, etc.). The setup script will warn you if your glibc is older.
-> - **Linux runtime libraries:** The prebuilt backends require `libgomp.so.1`; Vulkan additionally requires `libvulkan.so.1` and a working GPU driver. The setup script now checks these before installing a backend and prints the exact distro package command when one is missing.
-> - **Linux OpenVINO NPU:** Intel Core Ultra, x86_64 Linux, kernel 6.6+, a working `/dev/accel/accel0` device, Python 3 with `venv`, and the Intel Linux NPU driver are required.
-
----
-
-## <a id="troubleshooting-faq"></a>🛠️ Troubleshooting & FAQ
-
-<details>
-  <summary><strong> Reset Environment: If a build fails or you want to clear dependencies</strong></summary>
-  <p>Run <code>scripts/reset/reset.ps1</code> (Windows) or <code>scripts/reset/reset.sh</code> (Linux/macOS). This will clear temporary compilation and package caches to repair your environment. <em>(Note: This preserves your model weights and generated output images).</em></p>
-</details>
-
-<details>
-  <summary><strong> Linux backends fail to start with <code>GLIBC_2.38 not found</code></strong></summary>
-  <p>The prebuilt binaries require glibc 2.38+ (e.g. Ubuntu 24.04). If your distribution uses an older glibc version, you can upgrade your operating system or compile the backend from source (see the <a href="#building-from-source">Building From Source</a> guide below).</p>
-</details>
-
-<details>
-  <summary><strong> Port Conflicts: Default port address already busy</strong></summary>
-  <p>The web user interface runs on port <code>1420</code> by default. The GPU backend manager attempts to bind to port <code>8080</code> first, then automatically detects and falls back to a free system port if <code>8080</code> is already occupied.</p>
-</details>
-
-<details>
-  <summary><strong> Opening the studio from another device on your network</strong></summary>
-  <p>The web interface only accepts connections from the computer it runs on, because it has no login. To reach it from another device on purpose, start it with <code>UAIS_HOST=0.0.0.0</code> (for example <code>UAIS_HOST=0.0.0.0 ./linux.sh</code>, or <code>set UAIS_HOST=0.0.0.0</code> before running <code>windows.bat</code>). Anyone on that network can then use it.</p>
-</details>
-
-<details>
-  <summary><strong> Linux ROCm not loading for AMD Radeon GPUs</strong></summary>
-  <p>Ensure your AMD GPU hardware and host kernel are fully compatible with ROCm 7.13. If ROCm fails to initialize correctly, the application will automatically fall back to Vulkan acceleration.</p>
-</details>
-
-<details>
-  <summary><strong> Linux uses the integrated GPU instead of the discrete GPU</strong></summary>
-  <p>On dual-GPU Linux systems, Vulkan device order can put the integrated Intel GPU at <code>vulkan0</code> and the discrete AMD/NVIDIA GPU at <code>vulkan1</code>. The launcher now tries to prefer a discrete Vulkan device when <code>vulkaninfo --summary</code> is available. To force a device manually, start the app with <code>SD_VULKAN_DEVICE=vulkan1 ./linux.sh</code> or use another index such as <code>vulkan0</code>/<code>vulkan2</code>.</p>
-</details>
-
-<details>
-  <summary><strong> Windows exits with code <code>3221225781</code> (0xC0000135)</strong></summary>
-  <p>This code means Windows could not locate a required backend DLL:</p>
-  <ul>
-    <li><strong>For AMD/Intel Vulkan:</strong> Rerun <code>scripts/setup/setup.ps1</code>. Setup installs the required Microsoft Visual C++ x64 runtime and replaces stale Vulkan binaries with the compatible pinned build. Approve the Windows administrator prompt when it appears.</li>
-    <li><strong>For NVIDIA CUDA:</strong> Install or update your NVIDIA graphics driver, then rerun the setup script to restore the CUDA runtime DLLs.</li>
-  </ul>
-  <p>If setup cannot install the runtime, install Microsoft's official <a href="https://aka.ms/vc14/vc_redist.x64.exe">Visual C++ Redistributable for x64</a> manually, restart Windows, and rerun setup. A custom Vulkan build is not the first fix for this exit code.</p>
-</details>
-
-<details>
-  <summary><strong> Windows exits with code <code>3221225501</code> (0xC000001D)</strong></summary>
-  <p>This is an illegal CPU instruction from an older machine-specific Windows backend build; it is not evidence that the model or RTX GPU is unsupported. Rerun <code>scripts/setup/setup.ps1</code> to replace the CPU/CUDA binaries with runtime-dispatched builds and install the matching CUDA 12.8 runtime. The corrected CUDA package includes Blackwell targets for RTX 50-series GPUs.</p>
-</details>
-
-<details>
-  <summary><strong> Generation shows "server is not responding or crashed"</strong></summary>
-  <p>This indicates that the local backend engine process terminated. Check your launch terminal (where you executed <code>windows.bat</code>, <code>./linux.sh</code>, or <code>./mac.sh</code>) for the exact console error. Common causes include glibc version mismatches, missing Vulkan drivers, or system out-of-memory (OOM) issues.</p>
-</details>
-
----
-
-## <a id="building-from-source"></a>🔨 Building From Source
-
-The setup script (`scripts/setup/setup.sh`) now automates building and setting up the CUDA backend from source when selected. If you want to manually build all backends (CPU, Vulkan, and CUDA) at once, you can run the included `scripts/build/build_from_source.sh` script.
-
-For macOS, the included `scripts/build/build_from_source.sh` builds the Metal backend and copies it to `app/backend/mac/sd`.
-
-### Requirements
-- `git`, `cmake`, `make` (or `ninja`), and a C++17 compiler (`g++` / `clang++`).
-- For **CUDA**: the NVIDIA CUDA toolkit (`nvcc`) must be on your `PATH`.
-- For **Vulkan**: the Vulkan SDK / loader, a compatible driver, and `glslc` (Ubuntu/Debian package: `glslc`).
-- For **ROCm**: AMD ROCm development libraries.
-- For **macOS Metal**: Apple Command Line Tools or Xcode.
-
-### Build commands
-
-```bash
-# 1. Clone upstream
-git clone https://github.com/leejet/stable-diffusion.cpp.git
-cd stable-diffusion.cpp
-mkdir build && cd build
-
-# 2. Configure for your backend (pick ONE)
-# CPU only
-cmake .. -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release
-
-# CUDA
-cmake .. -DSD_CUDA=ON -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release
-
-# Vulkan
-cmake .. -DSD_VULKAN=ON -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release
-
-# ROCm
-cmake .. -DSD_HIPBLAS=ON -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release
-
-# macOS Metal
-cmake .. -DSD_METAL=ON -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release
-
-# 3. Build
-cmake --build . --config Release -j$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)
-
-# 4. Copy the binaries into this project
-cp bin/sd* /path/to/Portable-AI-Studio/app/backend/linux/<backend>/
-```
-
-After copying, rename the server binary to match what `scripts/server/serve.cjs` expects:
-- Vulkan: `sd` → `sd-vulkan`
-- ROCm: `sd` → `sd-rocm`
-
-Then restart the app with `./linux.sh` (Linux) or `./mac.sh` (macOS).
-
----
-
-## <a id="licensing"></a>📝 License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file. Bundles [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (MIT License). Model weights are subject to their respective creators' licenses.
+ULS is distributed under the [MIT license](LICENSE). Copyright © 2026 Tech Jarves. Third-party engines, libraries and model weights have their own licenses.
