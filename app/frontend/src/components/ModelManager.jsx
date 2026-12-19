@@ -113,6 +113,33 @@ function describeModelFile(filename, fallbackName) {
 }
 
 
+// Keep the open menu inside the Models pane when the window or sidebar resizes.
+function positionRowMenu(menu) {
+  if (!menu) return;
+  const pane = menu.closest(".page-scroll");
+  const trigger = menu.parentElement;
+  const margin = 8;
+  const gap = 6;
+
+  const update = () => {
+    const bounds = pane.getBoundingClientRect();
+    const anchor = trigger.getBoundingClientRect();
+    const above = anchor.top - bounds.top - gap - margin;
+    const below = bounds.bottom - anchor.bottom - gap - margin;
+    menu.style.maxWidth = `${pane.clientWidth - 2 * margin}px`;
+    menu.style.right = `${Math.min(0, anchor.right - bounds.left - menu.offsetWidth - margin)}px`;
+
+    const openUp = below < menu.scrollHeight + 2 && above > below;
+    menu.classList.toggle("opens-up", openUp);
+    menu.style.maxHeight = `${Math.max(0, openUp ? above : below)}px`;
+  };
+
+  update();
+  const observer = new ResizeObserver(update);
+  observer.observe(pane);
+  return () => observer.disconnect();
+}
+
 const MODEL_FILTERS = [
   { id: "vision", label: "Vision" },
   { id: "uncensored", label: "Uncensored" },
@@ -1946,7 +1973,7 @@ function ModelManager({
               </div>
             </div>
           ) : (
-            <ul className="row-list">
+            <ul className="row-list models-local-list">
               {filteredLocalModels.map((model) => {
                 const filename = model.filename;
                 const isActive = isModelActive(filename);
@@ -2035,7 +2062,7 @@ function ModelManager({
                             <MoreHorizontal size={17} aria-hidden="true" />
                           </button>
                           {menuOpen && (
-                            <div className="popover models-row-popover" role="menu">
+                            <div ref={positionRowMenu} className="popover models-row-popover" role="menu">
                               <div className="models-row-popover-file" title={model.linkedFrom || filename}>{model.linkedFrom || filename}</div>
                               {activeModelType === "text" && (
                                 <button type="button" role="menuitem" className="models-row-popover-item"
