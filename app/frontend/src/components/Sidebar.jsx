@@ -111,6 +111,9 @@ function RecentSection({ id, label, items, isOpen, onToggle }) {
               title={item.title}
             >
               <span className="sidebar-history-title">{item.title}</span>
+              {item.isGenerating && (
+                <span className="sidebar-history-spinner" role="status" aria-label="Generating a reply" title="Generating a reply" />
+              )}
               <button
                 type="button"
                 className="sidebar-history-delete"
@@ -123,9 +126,6 @@ function RecentSection({ id, label, items, isOpen, onToggle }) {
               >
                 <Trash2 size={15} />
               </button>
-              {item.isGenerating && (
-                <span className="sidebar-history-spinner" role="status" aria-label="Generating a reply" title="Generating a reply" />
-              )}
             </div>
           </li>
         ))}

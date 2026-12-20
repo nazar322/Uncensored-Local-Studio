@@ -4223,7 +4223,7 @@ html[data-theme]:not([data-theme="light"]):not([data-theme="dark"]) {
   animation: spin 0.9s linear infinite;
 }
 
-/* Keep the spinner at the right edge and reveal the delete button beside it. */
+/* Let the spinner use the trailing space until the delete button appears on its right. */
 .sidebar-history-item[aria-busy="true"]:not(:hover):not(:focus-within) .sidebar-history-delete {
   display: none;
 }
