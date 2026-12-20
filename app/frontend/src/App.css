@@ -735,7 +735,7 @@ body {
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
-  padding: 10px 16px 0;
+  padding: 10px 16px;
 }
 
 .chat-thread-sidebar-btn {
@@ -779,7 +779,7 @@ body {
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 8px 24px 24px;
+  padding: 0 24px 24px;
 }
 
 .chat-messages::-webkit-scrollbar {
@@ -1371,10 +1371,6 @@ body {
   .text-chat-layout {
     grid-template-columns: 1fr;
     overflow: auto;
-  }
-
-  .text-chat-main {
-    min-height: 620px;
   }
 
   .text-chat-settings {
