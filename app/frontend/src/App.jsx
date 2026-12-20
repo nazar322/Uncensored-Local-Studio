@@ -237,6 +237,7 @@ function App() {
   // Lifted Chat History States
   const [conversations, setConversations] = useState([]);
   const [activeConversationId, setActiveConversationId] = useState(() => readRoute().conversationId);
+  const [chatGeneration, setChatGeneration] = useState(null);
 
   // Keep the URL in step with the screen; the first sync replaces the entry so the
   // initial load doesn't add an extra back-button step
@@ -386,6 +387,7 @@ function App() {
 
   const handleDeleteConversation = useCallback((id, e) => {
     if (e) e.stopPropagation();
+    if (chatGeneration?.conversationId === id) chatGeneration.discard();
     setConversations((prev) => {
       const filtered = prev.filter((c) => c.id !== id);
       return filtered;
@@ -396,7 +398,7 @@ function App() {
     if (activeConversationId === id) {
       setActiveConversationId(null);
     }
-  }, [activeConversationId]);
+  }, [activeConversationId, chatGeneration]);
 
   const refreshSpeechTranscriptions = useCallback(async () => {
     try {
@@ -748,6 +750,7 @@ function App() {
       onNewChat={handleNewChat}
       conversations={conversations}
       activeConversationId={activeConversationId}
+      generatingConversationId={chatGeneration?.conversationId}
       setActiveConversationId={setActiveConversationId}
       onDeleteConversation={handleDeleteConversation}
       speechTranscriptions={speechTranscriptions}
@@ -755,7 +758,7 @@ function App() {
       setSelectedSpeechTranscript={setSelectedSpeechTranscript}
       onDeleteSpeechTranscription={handleDeleteSpeechTranscription}
     />
-  ), [sidebarVisible, toggleSidebar, activeTab, openTabFromSidebar, specs, telemetry, handleNewChat, conversations, activeConversationId, handleDeleteConversation, speechTranscriptions, selectedSpeechTranscript, handleDeleteSpeechTranscription]);
+  ), [sidebarVisible, toggleSidebar, activeTab, openTabFromSidebar, specs, telemetry, handleNewChat, conversations, activeConversationId, chatGeneration, handleDeleteConversation, speechTranscriptions, selectedSpeechTranscript, handleDeleteSpeechTranscription]);
 
   // The status bar unloads models itself; keep the screens' view in step. The picked image
   // model stays selected so the next generate loads it again.
@@ -835,7 +838,8 @@ function App() {
             setActiveModel={setActiveModel}
             setServerRunning={setServerRunning}
             conversations={conversations}
-            setConversations={setConversations}
+            chatGeneration={chatGeneration}
+            setChatGeneration={setChatGeneration}
             activeConversationId={activeConversationId}
             setActiveConversationId={setActiveConversationId}
             saveConversationState={saveConversationState}

@@ -4215,6 +4215,23 @@ html[data-theme]:not([data-theme="light"]):not([data-theme="dark"]) {
   white-space: nowrap;
 }
 
+.sidebar-history-spinner {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0 7px;
+  border: 2px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-top-color: currentColor;
+  border-right-color: currentColor;
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+/* Keep the spinner at the right edge and reveal the delete button beside it. */
+.sidebar-history-item[aria-busy="true"]:not(:hover):not(:focus-within) .sidebar-history-delete {
+  display: none;
+}
+
 .sidebar .sidebar-history-delete {
   flex-shrink: 0;
   width: 28px;

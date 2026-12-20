@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { LoaderCircle, Trash2, Square, X, ChevronDown, Globe2, Plus, PenLine, Lightbulb, Zap, FileText, ArrowUp, Brain, Mic, AudioLines, Image as ImageIcon, PanelLeft, FileDown } from "lucide-react";
 import {
   getBackendStatus,
@@ -12,6 +12,7 @@ import {
   stopLlm,
 } from "../services/api";
 import { exportChatToPdf, getChatPdfTitle } from "../utils/exportChatToPdf";
+import { createChatGeneration, generationForChat } from "../utils/chatGeneration";
 import katex from "katex";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import "katex/dist/katex.min.css";
@@ -118,6 +119,20 @@ const messageContainsImage = (message) => (
   message.content.some((item) => item?.type === "image_url" && item?.image_url?.url)
 );
 
+function estimateTokens(text) {
+  const value = String(text || "").trim();
+  if (!value) return 0;
+  const wordCount = value.split(/\s+/).filter(Boolean).length;
+  return Math.max(wordCount, Math.ceil(value.length / 4));
+}
+
+function estimateMessageTokens(message) {
+  const text = Array.isArray(message.content)
+    ? message.content.map(item => item.text || "").join(" ")
+    : message.content;
+  return estimateTokens(text);
+}
+
 function TextChat({ 
   specs, 
   showAlert, 
@@ -127,7 +142,8 @@ function TextChat({
   setActiveModel, 
   setServerRunning,
   conversations,
-  setConversations,
+  chatGeneration,
+  setChatGeneration,
   activeConversationId,
   setActiveConversationId,
   saveConversationState,
@@ -146,18 +162,26 @@ function TextChat({
   const [models, setModels] = useState([]);
   const [status, setStatus] = useState({ ready: false, running: false, settings: {} });
   const [selectedModel, setSelectedModel] = useState("");
-  const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
-  const [isBusy, setIsBusy] = useState(false);
+  const [isChangingModel, setIsChangingModel] = useState(false);
+  const isBusy = isChangingModel || Boolean(chatGeneration);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [useWebSearch, setUseWebSearch] = useState(false);
   const [webTimeFilter, setWebTimeFilter] = useState("any");
   const [loadingModel, setLoadingModel] = useState(null);
-  const [tokenUsage, setTokenUsage] = useState({
-    prompt_tokens: 0,
-    completion_tokens: 0,
-    total_tokens: 0
-  });
+  const conversation = useMemo(() => conversations.find(c => c.id === activeConversationId),
+    [conversations, activeConversationId]);
+  const generation = generationForChat(chatGeneration, activeConversationId);
+  const pendingReply = useSyncExternalStore(generation.subscribe, generation.getSnapshot);
+  const messages = useMemo(() => {
+    const history = conversation?.messages || [];
+    return pendingReply ? [...history, pendingReply] : history;
+  }, [conversation, pendingReply]);
+  const contextUsed = useMemo(() => {
+    if (pendingReply) return generation.promptTokens;
+    return messages.at(-1)?.generationStats?.contextTokens ?? messages.reduce((sum, message) =>
+      sum + estimateMessageTokens(message) + estimateTokens(message.reasoning), 0);
+  }, [messages, pendingReply, generation]);
 
   useEffect(() => {
     if (setIsLlmLoaded) {
@@ -178,13 +202,6 @@ function TextChat({
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const estimateTokens = (text) => {
-    const value = String(text || "").trim();
-    if (!value) return 0;
-    const wordCount = value.split(/\s+/).filter(Boolean).length;
-    return Math.max(wordCount, Math.ceil(value.length / 4));
-  };
-
   const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
   const getAutoMaxResponseTokens = (promptTokens, thinkingEnabled) => {
@@ -201,14 +218,7 @@ function TextChat({
   const completedDownloadRef = useRef("");
   const loadingModelRef = useRef(null);
   const chatMessagesRef = useRef(null);
-  const prevMessagesLengthRef = useRef(0);
   const followGenerationRef = useRef(false);
-  const abortControllerRef = useRef(null);
-  // rAF batching: accumulate token updates and flush once per frame
-  const tokenBufferRef = useRef(null);
-  const rafRef = useRef(null);
-  // Debounced stats: only update stats pill every 250ms
-  const statsDebounceRef = useRef(null);
 
   const [attachments, setAttachments] = useState([]);
   const fileInputRef = useRef(null);
@@ -373,33 +383,11 @@ function TextChat({
     }
   }, [supportsVision]);
 
-  // Load conversation messages when activeConversationId changes
   useEffect(() => {
-    if (isBusy) return;
-    if (activeConversationId) {
-      const conv = conversations.find(c => c.id === activeConversationId);
-      if (conv) {
-        setMessages(conv.messages);
-        if (conv.model && models.some(m => m.filename === conv.model)) {
-          setSelectedModel(conv.model);
-        }
-        const total = conv.messages.reduce((sum, m) => {
-          const text = Array.isArray(m.content)
-            ? m.content.map(c => c.text || "").join(" ")
-            : (m.content || "");
-          return sum + estimateTokens(text) + estimateTokens(m.reasoning || "");
-        }, 0);
-        setTokenUsage({
-          prompt_tokens: Math.round(total * 0.7),
-          completion_tokens: Math.round(total * 0.3),
-          total_tokens: total
-        });
-      }
-    } else {
-      setMessages([]);
-      setTokenUsage({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
+    if (!activeModel && conversation?.model && models.some(m => m.filename === conversation.model)) {
+      setSelectedModel(conversation.model);
     }
-  }, [activeConversationId, conversations, models, isBusy]);
+  }, [activeModel, conversation, models]);
 
   const refresh = useCallback(async () => {
     const [nextModels, nextStatus] = await Promise.all([listLlmModels(), getLlmStatus()]);
@@ -438,36 +426,18 @@ function TextChat({
     return () => clearInterval(timer);
   }, [refresh]);
 
-  const handleStopGeneration = () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
-    }
-  };
+  useLayoutEffect(() => {
+    followGenerationRef.current = true;
+  }, [activeConversationId]);
 
-  useEffect(() => {
-    // Track the length even while the thread is unmounted (home screen), so the
-    // first message of a new or cleared chat is detected correctly
-    const len = messages.length;
-    const prevLen = prevMessagesLengthRef.current;
-    prevMessagesLengthRef.current = len;
-
-    const container = chatMessagesRef.current;
-    if (!container) return;
-
-    const lastMessage = messages[len - 1];
-    const isNewUserMessage = len > prevLen && lastMessage?.role === "user";
-    const isOpeningConversation = prevLen === 0 && len > 0;
-
+  useLayoutEffect(() => {
     // Scroll only the message list. scrollIntoView() also scrolls every scrollable
     // ancestor, which pushed the header and composer off screen while streaming.
-    // Follow new text only while the reader is at the bottom (see handleMessagesScroll),
-    // so scrolling up during generation is never pulled back down.
-    if (isNewUserMessage || isOpeningConversation) followGenerationRef.current = true;
-    if (followGenerationRef.current) {
+    const container = chatMessagesRef.current;
+    if (container && followGenerationRef.current) {
       container.scrollTo({ top: container.scrollHeight });
     }
-  }, [messages, isBusy, loadingModel]);
+  }, [messages, loadingModel]);
 
   // Lets the app hide its top bar while a conversation is on screen
   useEffect(() => {
@@ -483,17 +453,15 @@ function TextChat({
   const handleModelChange = async (filename) => {
     if (!filename) {
       if (status.ready) {
-        setIsBusy(true);
+        setIsChangingModel(true);
         try {
           await stopLlm();
           setStatus((prev) => ({ ...prev, ready: false, running: false }));
           setSelectedModel("");
-          setMessages([]);
-          setTokenUsage({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
         } catch (err) {
           showAlert({ title: "Unload Failed", message: err.message || String(err), danger: true });
         } finally {
-          setIsBusy(false);
+          setIsChangingModel(false);
         }
       }
       return;
@@ -515,7 +483,7 @@ function TextChat({
 
     setSelectedModel(filename);
     localStorage.setItem("selectedLlmModel", filename);
-    setIsBusy(true);
+    setIsChangingModel(true);
     setLoadingModel(filename);
     try {
       if (imageModel) {
@@ -525,15 +493,13 @@ function TextChat({
 
       const result = await startLlm(filename, textSettings);
       setStatus({ ...status, ...result, ready: true, running: true, settings: result.settings });
-      setMessages([]);
-      setTokenUsage({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
     } catch (err) {
       if (loadingModelRef.current === filename) {
         showAlert({ title: "Text Model Load Failed", message: err.message, danger: true });
       }
     } finally {
       setLoadingModel(null);
-      setIsBusy(false);
+      setIsChangingModel(false);
     }
   };
 
@@ -542,12 +508,8 @@ function TextChat({
       await stopLlm();
     } catch (_) {}
     setLoadingModel(null);
-    setIsBusy(false);
+    setIsChangingModel(false);
     setSelectedModel("");
-  };
-
-  const handleNewChat = () => {
-    setActiveConversationId(null);
   };
 
   const sendMessage = async () => {
@@ -622,47 +584,35 @@ function TextChat({
     const nextMessages = [...messages, { role: "user", content: userMessageContent }];
     const requestConversationMessages = [...messages, { role: "user", content: requestUserMessageContent }];
     followGenerationRef.current = true;
-    setMessages(nextMessages);
     setInput("");
-    setIsBusy(true);
+    setAttachments([]);
 
     const displayTitleText = text || (imageAttachments.length > 0 ? "Sent Image" : "Sent File");
     // Keep the full first line; the sidebar truncates visually
     const firstTitle = isNew ? displayTitleText.split("\n")[0].slice(0, 80) : null;
-    saveConversationState(convId, nextMessages, selectedModel, firstTitle);
+    const modelName = activeModel || selectedModel;
+    saveConversationState(convId, nextMessages, modelName, firstTitle);
 
+    const systemPrompt = textSettings?.systemPrompt || "You are a helpful local AI assistant.";
+    const combinedSystemPrompt = [
+      systemPrompt.trim(),
+      visionInstruction,
+    ].filter(Boolean).join("\n\n");
+    const requestMessages = [
+      ...(combinedSystemPrompt ? [{ role: "system", content: combinedSystemPrompt }] : []),
+      ...requestConversationMessages,
+    ];
+    const promptTokenEstimate = requestMessages.reduce((sum, message) => sum + estimateMessageTokens(message), 0);
     const requestStartedAt = performance.now();
-    setMessages([...nextMessages, {
+    const request = createChatGeneration(convId, promptTokenEstimate, {
       role: "assistant",
       content: "",
       generationStats: { status: "starting", tokens: 0, tokensPerSecond: 0, seconds: 0, vision: requestHasImage, web: useWebSearch },
-    }]);
-
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+    });
+    setChatGeneration(request);
+    const { signal } = request;
 
     try {
-      const systemPrompt = textSettings?.systemPrompt || "You are a helpful local AI assistant.";
-      const combinedSystemPrompt = [
-        systemPrompt.trim(),
-        visionInstruction,
-      ].filter(Boolean).join("\n\n");
-      const requestMessages = [
-        ...(combinedSystemPrompt ? [{ role: "system", content: combinedSystemPrompt }] : []),
-        ...requestConversationMessages,
-      ];
-      const promptTokenEstimate = requestMessages.reduce((sum, message) => {
-        const messageText = Array.isArray(message.content)
-          ? message.content.map((item) => item.text || "").join(" ")
-          : (message.content || "");
-        return sum + estimateTokens(messageText);
-      }, 0);
-      setTokenUsage({
-        prompt_tokens: promptTokenEstimate,
-        completion_tokens: 0,
-        total_tokens: promptTokenEstimate,
-      });
-
       let assistantText = "";
       let rawAssistantText = "";
       let assistantReasoning = "";
@@ -687,7 +637,7 @@ function TextChat({
         reasoningEffort,
         useWeb: useWebSearch,
         timeFilter: webTimeFilter,
-        signal: controller.signal,
+        signal,
       }, (_token, fullText, _reasoningToken, fullReasoning) => {
         const now = performance.now();
         if (streamedTokens === 0) {
@@ -715,46 +665,20 @@ function TextChat({
           ? thinkingDuration 
           : (thinkingStartedAt ? (now - thinkingStartedAt) / 1000 : 0);
 
-        // Debounced stats update: only update stats every 250ms for smoother UI
-        // while text still updates per-frame via rAF batching
-        const currentStats = {
-          status: "streaming",
-          tokens: streamedTokens,
-          tokensPerSecond: streamedTokens / generationSeconds,
-          seconds: (now - requestStartedAt) / 1000,
-        };
-        // rAF batching: accumulate updates and flush once per frame (~16ms)
-        // This reduces React re-renders from N per token to ~60/sec
-        tokenBufferRef.current = {
+        request.update({
+          role: "assistant",
           content: processed.content,
           reasoning: processed.reasoning,
           thinkingDuration: currentThinkingDuration,
-          stats: currentStats,
-        };
-
-        if (!rafRef.current) {
-          rafRef.current = requestAnimationFrame(() => {
-            const buffer = tokenBufferRef.current;
-            if (buffer) {
-              setMessages((prev) => {
-                const updated = [...prev];
-                if (updated.length > 0 && updated[updated.length - 1].role === "assistant") {
-                  updated[updated.length - 1] = {
-                    ...updated[updated.length - 1],
-                    content: buffer.content,
-                    reasoning: buffer.reasoning,
-                    thinkingDuration: buffer.thinkingDuration,
-                    generationStats: buffer.stats,
-                  };
-                }
-                return updated;
-              });
-              tokenBufferRef.current = null;
-            }
-            rafRef.current = null;
-          });
-        }
+          generationStats: {
+            status: "streaming",
+            tokens: streamedTokens,
+            tokensPerSecond: streamedTokens / generationSeconds,
+            seconds: (now - requestStartedAt) / 1000,
+          },
+        });
       });
+      signal.throwIfAborted();
 
       const completedAt = performance.now();
       let finalThinkingDuration = thinkingDuration;
@@ -770,9 +694,12 @@ function TextChat({
         : (completedAt - requestStartedAt) / 1000;
       const exactTokensPerSecond = Number(response.timings?.predicted_per_second)
         || (exactTokens / Math.max(0.001, exactSeconds));
+      const processed = processMessageContent(response.content || rawAssistantText || assistantText, response.reasoningContent || assistantReasoning);
+      const completionTokens = Math.max(exactTokens, estimateTokens(processed.content) + estimateTokens(processed.reasoning));
       const generationStats = {
         status: "complete",
         tokens: exactTokens,
+        contextTokens: Math.max(Number(response.usage?.total_tokens) || 0, promptTokenEstimate + completionTokens),
         tokensPerSecond: exactTokensPerSecond,
         seconds: exactSeconds,
         reasoningEffort,
@@ -780,7 +707,6 @@ function TextChat({
         truncated: response.finishReason === "length",
       };
       
-      const processed = processMessageContent(response.content || rawAssistantText || assistantText, response.reasoningContent || assistantReasoning);
       const finalMessages = [...nextMessages, {
         role: "assistant",
         content: processed.content,
@@ -789,71 +715,31 @@ function TextChat({
         generationStats,
         webSources: response.webSources || [],
       }];
-      setMessages(finalMessages);
-      saveConversationState(convId, finalMessages, selectedModel);
-      const finalCompletionEstimate = Math.max(
-        exactTokens,
-        estimateTokens(processed.content) + estimateTokens(processed.reasoning)
-      );
-      const finalUsageEstimate = {
-        prompt_tokens: promptTokenEstimate,
-        completion_tokens: finalCompletionEstimate,
-        total_tokens: promptTokenEstimate + finalCompletionEstimate,
-      };
-      setTokenUsage(response.usage
-        ? {
-            prompt_tokens: Math.max(Number(response.usage.prompt_tokens) || 0, finalUsageEstimate.prompt_tokens),
-            completion_tokens: Math.max(Number(response.usage.completion_tokens) || 0, finalUsageEstimate.completion_tokens),
-            total_tokens: Math.max(Number(response.usage.total_tokens) || 0, finalUsageEstimate.total_tokens),
-          }
-        : finalUsageEstimate
-      );
-      
-      // Clean up attached files on success
-      setAttachments([]);
+      saveConversationState(convId, finalMessages, modelName);
     } catch (err) {
-      if (err.name === "AbortError") {
-        setMessages((prev) => {
-          const updated = [...prev];
-          if (updated.length > 0 && updated[updated.length - 1].role === "assistant") {
-            const lastMsg = updated[updated.length - 1];
-            updated[updated.length - 1] = {
-              ...lastMsg,
-              generationStats: lastMsg.generationStats ? {
-                ...lastMsg.generationStats,
-                status: "complete",
-              } : null
-            };
-            saveConversationState(convId, updated, selectedModel);
-          }
-          return updated;
-        });
+      if (signal.aborted) {
+        const reply = request.getStoppedReply();
+        if (reply) saveConversationState(convId, [...nextMessages, reply], modelName);
       } else {
         const finalMessages = [...nextMessages, { role: "assistant", content: `Error: ${err.message}`, error: true }];
-        setMessages(finalMessages);
-        saveConversationState(convId, finalMessages, selectedModel);
+        saveConversationState(convId, finalMessages, modelName);
       }
     } finally {
-      setIsBusy(false);
-      abortControllerRef.current = null;
-      setTimeout(() => {
-        followGenerationRef.current = false;
-      }, 250);
+      request.dispose();
+      setChatGeneration(null);
     }
   };
 
   const handleClearChat = () => {
-    setMessages([]);
-    setTokenUsage({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
+    if (pendingReply) generation.discard();
     if (activeConversationId) {
-      saveConversationState(activeConversationId, [], selectedModel);
+      saveConversationState(activeConversationId, [], conversation?.model || selectedModel);
     }
   };
 
   const handleExportPdf = async () => {
-    if (!chatMessagesRef.current || messages.length === 0 || isBusy || isExportingPdf) return;
+    if (!chatMessagesRef.current || messages.length === 0 || pendingReply || isExportingPdf) return;
 
-    const conversation = conversations.find((item) => item.id === activeConversationId);
     const title = getChatPdfTitle(conversation, messages);
     setIsExportingPdf(true);
     try {
@@ -879,9 +765,10 @@ function TextChat({
     ? modelDisplayName(status.settings.model)
     : "Select model";
   const contextMax = status.settings?.contextSize || 4096;
-  const contextUsed = tokenUsage.total_tokens || 0;
   const contextPercent = Math.min(100, Math.round((contextUsed / contextMax) * 100));
-  const composerPlaceholder = status.ready ? "Ask anything" : "Select a model to start chatting";
+  const composerPlaceholder = chatGeneration && !pendingReply
+    ? "Generating a reply in another chat…"
+    : status.ready ? "Ask anything" : "Select a model to start chatting";
 
   const homeSuggestions = [
     ...(status.ready ? [
@@ -1046,8 +933,8 @@ function TextChat({
               )}
             </div>
 
-            {isBusy && status.ready ? (
-              <button type="button" className="chat-composer-stop-btn" onClick={handleStopGeneration} aria-label="Stop generating" title="Stop generating">
+            {pendingReply ? (
+              <button type="button" className="chat-composer-stop-btn" onClick={generation.stop} aria-label="Stop generating" title="Stop generating">
                 <Square size={14} fill="currentColor" />
               </button>
             ) : (
@@ -1055,7 +942,7 @@ function TextChat({
                 type="button"
                 className="chat-composer-send-btn"
                 onClick={sendMessage}
-                disabled={(!input.trim() && attachments.length === 0) || !status.ready}
+                disabled={isBusy || (!input.trim() && attachments.length === 0) || !status.ready}
                 aria-label="Send message"
                 title="Send message"
               >
@@ -1113,7 +1000,7 @@ function TextChat({
                 type="button"
                 className="m3-btn m3-btn-outlined chat-pdf-export-button"
                 onClick={handleExportPdf}
-                disabled={messages.length === 0 || isBusy || isExportingPdf}
+                disabled={messages.length === 0 || Boolean(pendingReply) || isExportingPdf}
                 title="Download this chat as a PDF"
                 aria-label="Download this chat as a PDF"
               >
@@ -1143,6 +1030,7 @@ function TextChat({
             </div>
 
             <div
+              key={activeConversationId}
               ref={chatMessagesRef}
               className="chat-messages"
               onScroll={handleMessagesScroll}

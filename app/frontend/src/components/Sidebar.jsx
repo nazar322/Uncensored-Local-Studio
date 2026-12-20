@@ -105,6 +105,7 @@ function RecentSection({ id, label, items, isOpen, onToggle }) {
               role="button"
               tabIndex={0}
               aria-current={item.isActive ? "page" : undefined}
+              aria-busy={item.isGenerating || undefined}
               onClick={item.open}
               onKeyDown={activateOnKey}
               title={item.title}
@@ -122,6 +123,9 @@ function RecentSection({ id, label, items, isOpen, onToggle }) {
               >
                 <Trash2 size={15} />
               </button>
+              {item.isGenerating && (
+                <span className="sidebar-history-spinner" role="status" aria-label="Generating a reply" title="Generating a reply" />
+              )}
             </div>
           </li>
         ))}
@@ -141,6 +145,7 @@ function Sidebar({
   onNewChat,
   conversations = [],
   activeConversationId,
+  generatingConversationId,
   setActiveConversationId,
   onDeleteConversation,
   speechTranscriptions = [],
@@ -223,6 +228,7 @@ function Sidebar({
       title: chatTitle(conv),
       time: toTime(conv.timestamp),
       isActive: activeTab === "chat" && activeConversationId === conv.id,
+      isGenerating: generatingConversationId === conv.id,
       open: () => {
         setActiveConversationId(conv.id);
         setActiveTab("chat");
@@ -249,7 +255,7 @@ function Sidebar({
       { id: "transcriptions", label: "Transcriptions", items: transcripts.filter(matches).sort(newestFirst) },
     ];
   }, [
-    query, conversations, speechTranscriptions, activeTab, activeConversationId,
+    query, conversations, speechTranscriptions, activeTab, activeConversationId, generatingConversationId,
     selectedSpeechTranscript, setActiveTab, setActiveConversationId,
     setSelectedSpeechTranscript, onDeleteConversation, onDeleteSpeechTranscription
   ]);
