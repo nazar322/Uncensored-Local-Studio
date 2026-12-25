@@ -109,6 +109,65 @@ test("server starts only on request and keeps model controls off the client port
   await assert.rejects(fetch(base + "/v1/models"));
 });
 
+test("model discovery publishes the running slot and preserves a smaller output limit", async t => {
+  const meta = { n_ctx: 32768, n_ctx_train: 131072, n_params: 7_000_000_000, ftype: "Q4_K_M" };
+  const model = {
+    id: "local.gguf", meta, architecture: { input_modalities: ["text", "image"] },
+    context_length: 131072, limit: { output: 4096, input: 8192 }, top_provider: { is_moderated: false },
+  };
+  const { base, start, state } = await setup(t, (req, res) => {
+    res.end(JSON.stringify({ object: "list", models: [{ name: model.id }], data: [model] }));
+  });
+  state.contextLimitsOutput = true;
+  await start();
+  const result = await (await fetch(base + "/v1/models")).json();
+  assert.deepEqual(result, {
+    object: "list", models: [{ name: model.id }],
+    data: [{
+      ...model, context_window: 32768, context_length: 32768, max_model_len: 32768, max_output_tokens: 4096,
+      limit: { input: 8192, context: 32768, output: 4096 },
+      top_provider: { is_moderated: false, context_length: 32768, max_completion_tokens: 4096 },
+    }],
+  });
+});
+
+test("model limits follow reloads and never use the training window or another model's slot", async t => {
+  const { base, start, state } = await setup(t, (req, res) => {
+    res.end(JSON.stringify({ data: [
+      { id: state.model, meta: { n_ctx_train: 131072 } },
+      { id: "other.gguf", meta: { n_ctx_train: 262144 } },
+    ] }));
+  });
+  const list = async () => (await (await fetch(base + "/v1/models")).json()).data;
+  state.contextLimitsOutput = true;
+  state.actualContext = 32768;
+  await start();
+  const [active, other] = await list();
+  assert.equal(active.meta.n_ctx, 32768);
+  assert.equal(active.context_window, 32768);
+  assert.equal(active.max_output_tokens, 32768);
+  assert.deepEqual(other, { id: "other.gguf", meta: { n_ctx_train: 262144 } });
+
+  state.actualContext = 8192;
+  state.contextLimitsOutput = false;
+  const [reloaded] = await list();
+  assert.equal(reloaded.context_window, 8192);
+  assert.equal(reloaded.max_output_tokens, undefined);
+  state.actualContext = 0;
+  assert.deepEqual((await list())[0], { id: state.model, meta: { n_ctx_train: 131072 } });
+});
+
+test("model discovery preserves upstream HTTP errors", async t => {
+  const { base, start } = await setup(t, (req, res) => {
+    res.writeHead(503, { "Content-Type": "text/plain" });
+    res.end("Loading");
+  });
+  await start();
+  const response = await fetch(base + "/v1/models");
+  assert.equal(response.status, 503);
+  assert.equal(await response.text(), "Loading");
+});
+
 test("proxy follows the loaded model and forwards SSE as tokens arrive", { timeout: 10000 }, async t => {
   let stream;
   let received;

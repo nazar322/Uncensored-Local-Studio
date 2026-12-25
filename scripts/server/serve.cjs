@@ -6249,6 +6249,9 @@ const apiServer = createApiServer({
     return {
       port: PORT_LLM,
       model: llmReady && !optimizing ? llmSettings.apiModelId : null,
+      actualContext: llmSettings.contextPlan?.actualTokens,
+      // ULS leaves llama.cpp context shifting off unless the launch environment enables it.
+      contextLimitsOutput: /^(?:0|false|off|no)?$/i.test(process.env.LLAMA_ARG_CONTEXT_SHIFT ?? ""),
       loading: Boolean(llmProc && !llmReady && !optimizing),
       optimizing,
     };

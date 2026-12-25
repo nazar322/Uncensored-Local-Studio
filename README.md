@@ -72,11 +72,26 @@ Use the current text model in an OpenAI-compatible client while keeping the ULS 
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/v1/models` | List the loaded text model |
+| GET | `/v1/models` | List the loaded text model and its current token limits |
 | POST | `/v1/chat/completions` | Send chat messages, optionally with `"stream": true` |
 | POST | `/v1/completions` | Complete a text prompt |
 
 **Stop server** closes the client port and leaves your model loaded. The server follows model changes and returns HTTP 503 while no model is ready or optimization is running. ULS remembers the last successful port and starts each session with API sharing off.
+
+### Model metadata
+
+`GET /v1/models` keeps llama.cpp's model metadata and publishes the same token limits under several field names in each `data[]` entry. Clients can read the fields they support from the same URL.
+
+| Limit | Fields |
+| --- | --- |
+| Active context window | `context_window`, `context_length`, `max_model_len`, `limit.context`, `top_provider.context_length` |
+| Output ceiling | `max_output_tokens`, `limit.output`, `top_provider.max_completion_tokens` |
+
+For example, if a model trained with 131,072 tokens runs with a 32,768-token window, the context fields report `32768`. ULS reads the running slot's `meta.n_ctx` or the slot size recorded at load time. The training length stays in `meta.n_ctx_train`.
+
+With context shifting off, input and output share that window. The output ceiling is the smaller of the window and any separate output limit reported by the backend. The prompt reduces the space left for a reply. With context shifting enabled, ULS only publishes an explicit output limit.
+
+Refresh the client's model list after reloading a model with a different window. ARX uses the detected size for new profiles. For an existing profile, select **Use 32K (From API)** or the corresponding detected size and save the profile.
 
 ### API keys and LAN access
 

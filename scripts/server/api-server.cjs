@@ -5,6 +5,7 @@ const os = require("node:os");
 
 const LOCAL = "127.0.0.1";
 const DEFAULT_PORT = 10087;
+const MAX_MODEL_LIST_BYTES = 4 * 1024 * 1024;
 const MANAGEMENT = "/api/llm/server/";
 const routes = new Map([
   ["GET /v1/models", "/v1/models"],
@@ -33,6 +34,74 @@ function fail(statusCode, message) {
 
 function validPort(port) {
   return Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+function tokenCount(...values) {
+  // Clients store token counts as signed 32-bit integers. Ignore unset and unlimited sentinels.
+  return values.find(n => Number.isInteger(n) && n > 0 && n <= 0x7fffffff);
+}
+
+function metadataObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function addModelLimits(entry, backend) {
+  if (typeof entry?.id !== "string" || !entry.id) return;
+  const active = entry.id === backend.model;
+  // n_ctx belongs to the running slot. Older builds report it only in /props.
+  // n_ctx_train and the requested launch size can both exceed that slot.
+  const slot = tokenCount(entry.meta?.n_ctx, active && backend.actualContext);
+  const context = slot ?? tokenCount(
+    entry.context_window, entry.context_length, entry.max_model_len,
+    entry.limit?.context, entry.top_provider?.context_length,
+  );
+  let output = tokenCount(
+    entry.max_output_tokens, entry.limit?.output, entry.top_provider?.max_completion_tokens,
+    entry.max_completion_tokens, entry.meta?.max_output_tokens, entry.meta?.max_completion_tokens,
+  );
+  // Without context shifting, prompt and reply share a single window. A
+  // request's max_tokens and the studio chat defaults are not model limits.
+  if (active && backend.contextLimitsOutput && context) {
+    output = Math.min(output ?? context, context);
+  }
+  if (!context && !output) return;
+
+  // Keep the original llama.cpp metadata and provider-specific fields intact.
+  const limit = metadataObject(entry.limit);
+  const provider = metadataObject(entry.top_provider);
+  if (context) {
+    entry.context_window = context;
+    entry.context_length = context;
+    entry.max_model_len = context;
+    limit.context = context;
+    provider.context_length = context;
+    if (slot) {
+      entry.meta = metadataObject(entry.meta);
+      entry.meta.n_ctx = slot;
+    }
+  }
+  if (output) {
+    entry.max_output_tokens = output;
+    limit.output = output;
+    provider.max_completion_tokens = output;
+  }
+  entry.limit = limit;
+  entry.top_provider = provider;
+}
+
+async function readModelList(response, backend) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response) {
+    size += chunk.length;
+    if (size > MAX_MODEL_LIST_BYTES) throw new Error("Model list is too large.");
+    chunks.push(chunk);
+  }
+  const list = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (Array.isArray(list?.data)) {
+    for (const entry of list.data) addModelLimits(entry, backend);
+  }
+  return list;
 }
 
 function digest(secret) {
@@ -104,7 +173,8 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
       res.setHeader("WWW-Authenticate", "Bearer");
       return reject(401, "A valid API key is required.", "authentication_error");
     }
-    const { model, port, optimizing } = getBackend();
+    const backend = getBackend();
+    const { model, port, optimizing } = backend;
     if (!model) {
       return reject(503, optimizing ? "Model optimization is in progress." : "Load a text model in ULS.", "server_error");
     }
@@ -123,6 +193,14 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
         hostname: LOCAL, port, method: req.method, path,
         headers: post ? { "Content-Type": "application/json", "Content-Length": body.length } : {},
       }, (response) => {
+        // Only the successful model list needs buffering. Stream completions and errors as received.
+        if (path === "/v1/models" && response.statusCode === 200) {
+          return readModelList(response, backend).then(list => {
+            if (!res.destroyed) reply(res, 200, list);
+          }).catch(() => {
+            if (!res.destroyed && !res.headersSent) reject(502, "Could not read the model list.", "server_error");
+          });
+        }
         res.writeHead(response.statusCode, {
           "Content-Type": response.headers["content-type"] || "application/json",
           "Cache-Control": "no-store",
