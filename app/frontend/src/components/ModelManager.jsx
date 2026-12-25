@@ -419,10 +419,11 @@ function ModelManager({
   showAlert = async ({ message }) => window.alert(message), 
   showConfirm = async ({ message }) => window.confirm(message), 
   activeTab,
+  activeModelType,
+  setActiveModelType,
   specs,
   textSettings,
 }) {
-  const [activeModelType, setActiveModelType] = useState("image"); // "image", "text", "speech", or "tts"
   const [localModels, setLocalModels] = useState([]);
   const [isLoadingModels, setIsLoadingModels] = useState(true);
   const [downloadingModelId, setDownloadingModelId] = useState(null);

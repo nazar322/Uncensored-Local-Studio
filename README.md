@@ -13,6 +13,7 @@
 
 <p align="center">
   <a href="#getting-started">Quick start</a> ·
+  <a href="#api-server">API Server</a> ·
   <a href="#text-models">GGUF models</a> ·
   <a href="#qwen4-on-a-gtx-1080-max-q">Qwen4 benchmarks</a> ·
   <a href="#supported-models">Other models</a> ·
@@ -60,6 +61,32 @@ Open the address printed by the launcher, usually [http://localhost:1420](http:/
 4. Open **New chat** and send a prompt. For text extraction from PDFs, a text model is enough. Image attachments require a compatible vision model and projector.
 
 Already have the weights? Put text GGUFs in `app/llm-models/` or [link them in place](#single-and-split-gguf-files). Image checkpoints go in `app/models/`.
+
+## API Server
+
+Use the current text model in an OpenAI-compatible client while keeping the ULS chat open.
+
+1. Load a model in **Models → Text**, then open **API Server** in the sidebar.
+2. Leave **Access** on **This computer only**, choose a free port and select **Start server**.
+3. Copy **Base URL** (initially `http://127.0.0.1:10087/v1`) and **Model ID** into the client. If the client requires an API key and you have no keys in ULS, enter `local`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/v1/models` | List the loaded text model |
+| POST | `/v1/chat/completions` | Send chat messages, optionally with `"stream": true` |
+| POST | `/v1/completions` | Complete a text prompt |
+
+**Stop server** closes the client port and leaves your model loaded. The server follows model changes and returns HTTP 503 while no model is ready or optimization is running. ULS remembers the last successful port and starts each session with API sharing off.
+
+### API keys and LAN access
+
+Enter a name and select **Create key**. Copy the key before leaving the page. ULS stores a hash in `app/config/api-server.json` and shows the full key only once. Creating the first key immediately requires `Authorization: Bearer <key>` on every request to this port. Use **Revoke** to remove a client's key. Revoking the last key stops the API server.
+
+For a client running in **Docker Desktop** on the same computer, keep **Access** set to **This computer only**. Set the client's **Base URL** to `http://host.docker.internal:10087/v1` (adjust the port if needed) and use a key created in ULS. Requests to `host.docker.internal` always require a valid ULS key.
+
+To connect another device, stop the API server, create a key, select the private IPv4 address of your network under **Access**, then start the server. Use the displayed LAN address and key on the other device. Choose a trusted network because HTTP sends keys and messages without encryption.
+
+These controls apply to the selected API port. The studio UI (normally `1420`) and the internal llama.cpp port (normally `10086`) stay separate. The internal port remains accessible to programs on this computer without a ULS API key.
 
 ## Text models
 

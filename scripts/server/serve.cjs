@@ -22,6 +22,7 @@ const { completionPayload, readSample, readOffload, optimize } = require("./llm-
 const { reasoningBudget, reasoningCapabilities, reasoningFields } = require("./llm-reasoning.cjs");
 const { contextMetadata } = require("./gguf-header.cjs");
 const { planContext, nextLowerContext, recordActualContext } = require("./llm-context.cjs");
+const { createApiServer, MANAGEMENT: API_SERVER_PATH } = require("./api-server.cjs");
 
 // HTTP keep-alive agent for llama-server (eliminates TCP handshake per request)
 const llmHttpAgent = new http.Agent({
@@ -4442,8 +4443,12 @@ function buildLlmLaunch(settings, backend, model, port) {
     }
   }
 
+  // Without an alias llama.cpp sends the absolute file path in both model
+  // listings and completion events. Commas separate aliases on the CLI.
+  effective.apiModelId = filename.replaceAll(",", "_").trim();
   const args = [
     "--model", modelPath,
+    "--alias", effective.apiModelId,
     "--host", "127.0.0.1",
     "--port", String(port),
     "-lv", "1",
@@ -4590,7 +4595,7 @@ async function startLlmWithBackend(settings, backend, model, trial = null) {
     console.log("  [llm] exited with code", code, `(process ${procSeq})`);
   });
 
-  await waitForLlmReady(backend.key === "cpu" ? 720 : 360, proc, filename, trial?.signal);
+  await waitForLlmReady(backend.key === "cpu" ? 720 : 360, proc, effective.apiModelId, trial?.signal);
   if (!trial) {
     const props = await requestJson(`http://127.0.0.1:${PORT_LLM}/props`, null, 5000).catch(() => null);
     if (llmProc !== proc) throw new Error("llama.cpp stopped while reading model capabilities.");
@@ -6228,8 +6233,33 @@ function beginOptimization(body) {
   return state;
 }
 
+function trackChat(res) {
+  activeChats++;
+  res.once("close", () => activeChats--);
+}
+
+const apiServer = createApiServer({
+  file: path.join(LLM_CONFIG_DIR, "api-server.json"),
+  reservedPorts: () => [
+    PORT_FRONTEND, PORT_LLM, PORT_BACKEND, PORT_SPEECH, PORT_TTS,
+    PREFERRED_LLM_PORT, PREFERRED_BACKEND_PORT, PREFERRED_SPEECH_PORT, PREFERRED_TTS_PORT,
+  ],
+  getBackend() {
+    const optimizing = optimization?.state.status === "running";
+    return {
+      port: PORT_LLM,
+      model: llmReady && !optimizing ? llmSettings.apiModelId : null,
+      loading: Boolean(llmProc && !llmReady && !optimizing),
+      optimizing,
+    };
+  },
+  trackChat,
+  maxBodyBytes: MAX_JSON_BODY_BYTES,
+});
+
 // ── HTTP Server ───────────────────────────────────────────────────────────────
 const server = http.createServer(async (req, res) => {
+  if (req.url.startsWith(API_SERVER_PATH)) return apiServer.manage(req, res, readBody);
   if (optimizationConflict(req, res)) return;
   // CORS preflight
   if (req.method === "OPTIONS") {
@@ -7230,8 +7260,7 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     const body = await readJsonBody(req, res);
     if (!body) return;
     if (!llmReady) return json(res, 409, { ok: false, error: "Load a text model before sending a message." });
-    activeChats++;
-    res.once("close", () => activeChats--);
+    trackChat(res);
     await doLlmChat(req, res, body);
     return;
   }
@@ -7927,5 +7956,14 @@ server.listen(PORT_FRONTEND, process.env.UAIS_HOST || "127.0.0.1", () => {
 });
 
 // Graceful shutdown
-process.on("SIGINT",  async () => { await killBackend(); await killOpenVinoWorker(); await killLlm(); await stopSpeech(); await stopTts(); process.exit(0); });
-process.on("SIGTERM", async () => { await killBackend(); await killOpenVinoWorker(); await killLlm(); await stopSpeech(); await stopTts(); process.exit(0); });
+async function shutdown() {
+  apiServer.stop();
+  await killBackend();
+  await killOpenVinoWorker();
+  await killLlm();
+  await stopSpeech();
+  await stopTts();
+  process.exit(0);
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

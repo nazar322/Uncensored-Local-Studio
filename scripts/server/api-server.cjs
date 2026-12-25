@@ -1,0 +1,242 @@
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+
+const LOCAL = "127.0.0.1";
+const DEFAULT_PORT = 10087;
+const MANAGEMENT = "/api/llm/server/";
+const routes = new Map([
+  ["GET /v1/models", "/v1/models"],
+  ["POST /v1/chat/completions", "/v1/chat/completions"],
+  ["POST /v1/completions", "/v1/completions"],
+]);
+
+function privateIPv4(address) {
+  return /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(address);
+}
+
+function lanAddresses() {
+  return Object.entries(os.networkInterfaces()).flatMap(([name, entries]) =>
+    (entries || []).filter(i => !i.internal && i.family === "IPv4" && privateIPv4(i.address))
+      .map(i => ({ name, address: i.address })));
+}
+
+function reply(res, status, data) {
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(data));
+}
+
+function fail(statusCode, message) {
+  throw Object.assign(new Error(message), { statusCode });
+}
+
+function validPort(port) {
+  return Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+function digest(secret) {
+  return crypto.createHash("sha256").update(secret).digest("hex");
+}
+
+function readConfig(file) {
+  if (!fs.existsSync(file)) return { port: DEFAULT_PORT, keys: [] };
+  const config = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (!validPort(config.port) || !Array.isArray(config.keys) ||
+      !config.keys.every(k => typeof k.id === "string" && typeof k.name === "string" &&
+        typeof k.suffix === "string" && /^[0-9a-f]{64}$/.test(k.hash))) {
+    throw new Error("Invalid API server settings");
+  }
+  return config;
+}
+
+// Keep the studio UI, model controls and llama.cpp administration off the shared port.
+function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBytes }) {
+  let config;
+  let listener = null;
+  let host = LOCAL;
+  let starting = false;
+
+  function save(next) {
+    const temp = file + "." + crypto.randomUUID() + ".tmp";
+    try {
+      fs.writeFileSync(temp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+      fs.renameSync(temp, file);
+      config = next;
+    } catch {
+      fs.rmSync(temp, { force: true });
+      fail(500, "Could not save app/config/api-server.json.");
+    }
+  }
+
+  function status() {
+    const { model, loading, optimizing } = getBackend();
+    return {
+      running: Boolean(listener), host, port: config.port, addresses: lanAddresses(),
+      model, loading, optimizing,
+      keys: config.keys.map(({ id, name, suffix }) => ({ id, name, suffix })),
+    };
+  }
+
+  function authorized(req, loopbackHost) {
+    // Docker's hostname always requires a key, even on the local listener.
+    if (!config.keys.length) return host === LOCAL && loopbackHost;
+    const match = /^Bearer (uls_[\w-]+)$/i.exec(req.headers.authorization || "");
+    if (!match) return false;
+    const hash = Buffer.from(digest(match[1]), "hex");
+    return config.keys.some(k => crypto.timingSafeEqual(hash, Buffer.from(k.hash, "hex")));
+  }
+
+  function serve(req, res) {
+    const reject = (status, message, type = "invalid_request_error") =>
+      reply(res, status, { error: { message, type, code: status } });
+    const authority = req.headers.host?.toLowerCase();
+    const loopbackHost = authority === `${LOCAL}:${config.port}` || authority === `localhost:${config.port}`;
+    const allowed = host === LOCAL
+      ? loopbackHost || authority === `host.docker.internal:${config.port}`
+      : authority === `${host}:${config.port}` && privateIPv4(req.socket.remoteAddress);
+    if (!listener || !allowed) {
+      return reject(403, "This address is not allowed.");
+    }
+    const path = routes.get(`${req.method} ${req.url.split("?")[0]}`);
+    if (!path) return reject(404, "Unknown API endpoint.");
+    if (!authorized(req, loopbackHost)) {
+      res.setHeader("WWW-Authenticate", "Bearer");
+      return reject(401, "A valid API key is required.", "authentication_error");
+    }
+    const { model, port, optimizing } = getBackend();
+    if (!model) {
+      return reject(503, optimizing ? "Model optimization is in progress." : "Load a text model in ULS.", "server_error");
+    }
+    const post = req.method === "POST";
+    if (post && !/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) {
+      return reject(415, "Send a JSON request with Content-Type application/json.");
+    }
+    if (Number(req.headers["content-length"]) > maxBodyBytes) return reject(413, "Request is too large.");
+
+    // Forward only the JSON body. In particular, never pass the client's key or
+    // its choice of Host, target or other headers through to llama.cpp.
+    const forward = (body) => {
+      if (res.destroyed) return;
+      if (post) trackChat(res);
+      const upstream = http.request({
+        hostname: LOCAL, port, method: req.method, path,
+        headers: post ? { "Content-Type": "application/json", "Content-Length": body.length } : {},
+      }, (response) => {
+        res.writeHead(response.statusCode, {
+          "Content-Type": response.headers["content-type"] || "application/json",
+          "Cache-Control": "no-store",
+        });
+        response.on("error", () => res.destroy());
+        response.pipe(res);
+      });
+      res.once("close", () => upstream.destroy());
+      upstream.on("error", () => {
+        if (res.headersSent) res.destroy();
+        else if (!res.destroyed) reject(502, "The text model disconnected.", "server_error");
+      });
+      upstream.end(body);
+    };
+    if (!post) return forward();
+    const chunks = [];
+    let size = 0;
+    req.on("data", chunk => {
+      if (size > maxBodyBytes) return;
+      size += chunk.length;
+      if (size > maxBodyBytes) return reject(413, "Request is too large.");
+      chunks.push(chunk);
+    });
+    req.on("error", () => res.destroy());
+    req.on("end", () => {
+      if (size > maxBodyBytes) return;
+      const current = getBackend();
+      if (model !== current.model || port !== current.port || !authorized(req, loopbackHost)) {
+        return reject(409, "The model or API key changed. Retry the request.");
+      }
+      forward(Buffer.concat(chunks));
+    });
+  }
+
+  async function start({ port, host: address }) {
+    if (listener) fail(409, "Stop the API server before changing its settings.");
+    if (!validPort(port)) fail(400, "Choose a port between 1024 and 65535.");
+    if (reservedPorts().includes(port)) fail(409, `Port ${port} is reserved by ULS. Choose another port.`);
+    if (address !== LOCAL) {
+      if (!lanAddresses().some(i => i.address === address)) fail(400, "Choose an available private network address.");
+      if (!config.keys.length) fail(400, "Create an API key before sharing on the local network.");
+    }
+    const server = http.createServer(serve);
+    starting = true;
+    try {
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, address, resolve);
+      });
+      if (port !== config.port) save({ ...config, port });
+      host = address;
+      listener = server;
+    } catch (err) {
+      server.close();
+      if (err.statusCode) throw err;
+      fail(409, `Cannot listen on ${address}:${port}. Choose a different port or network.`);
+    } finally {
+      starting = false;
+    }
+  }
+
+  function stop() {
+    listener?.close();
+    listener?.closeAllConnections();
+    listener = null;
+    host = LOCAL;
+  }
+
+  async function manage(req, res, readBody) {
+    // Handle this before ULS's permissive CORS handler. A different site may
+    // neither manage listeners nor read a newly issued secret.
+    const local = [LOCAL, "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress);
+    const loopback = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+    if (!local || !loopback.test(req.headers.host) || req.headers["x-uls-api"] !== "1" ||
+        (req.headers.origin && !loopback.test(req.headers.origin.replace(/^https?:\/\//, "")))) {
+      return reply(res, 403, { error: "Manage the API server from ULS on this computer." });
+    }
+    try {
+      config ??= readConfig(file);
+      const action = req.url.slice(MANAGEMENT.length);
+      if (req.method === "GET" && action === "status") return reply(res, 200, status());
+      if (req.method !== "POST") fail(405, "Use POST for this operation.");
+      const body = await readBody(req).catch(() => fail(400, "Invalid JSON request."));
+      if (!body || typeof body !== "object") fail(400, "Invalid API server settings.");
+      if (starting) fail(409, "The API server is starting. Try again in a moment.");
+      if (action === "start") {
+        await start(body);
+      } else if (action === "stop") {
+        stop();
+      } else if (action === "keys") {
+        const name = typeof body.name === "string" && body.name.trim();
+        if (!name || name.length > 64) fail(400, "Enter a key name of up to 64 characters.");
+        const secret = "uls_" + crypto.randomBytes(32).toString("base64url");
+        const key = { id: crypto.randomUUID(), name, suffix: secret.slice(-4), hash: digest(secret) };
+        save({ ...config, keys: [...config.keys, key] });
+        return reply(res, 201, { ...status(), secret });
+      } else if (action === "revoke") {
+        const keys = config.keys.filter(k => k.id !== body.id);
+        if (keys.length === config.keys.length) fail(404, "This key no longer exists.");
+        // Never leave a protected listener running anonymously.
+        if (!keys.length) stop();
+        save({ ...config, keys });
+      } else {
+        fail(404, "Unknown API server operation.");
+      }
+      reply(res, 200, status());
+    } catch (err) {
+      reply(res, err.statusCode || 500, {
+        error: err.statusCode ? err.message : "Check app/config/api-server.json and restart ULS.",
+      });
+    }
+  }
+
+  return { manage, stop };
+}
+
+module.exports = { createApiServer, MANAGEMENT };

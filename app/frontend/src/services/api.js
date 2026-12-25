@@ -354,6 +354,16 @@ export async function getLlmBackends(refresh = false) {
   return await readJsonResponse(res, "The local server returned invalid text backend data.");
 }
 
+export async function apiServerRequest(action = "status", body) {
+  const res = await fetch(`/api/llm/server/${action}`, {
+    method: body ? "POST" : "GET",
+    headers: { "X-ULS-API": "1", ...(body && { "Content-Type": "application/json" }) },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  return readJsonResponse(res, "Could not reach the API server controls. Restart ULS.");
+}
+
 export async function getLlmStats() {
   const res = await fetch("/api/llm/stats");
   return await readJsonResponse(res, "The local server returned invalid text runtime stats.");

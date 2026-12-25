@@ -1,0 +1,110 @@
+.api-page {
+  --page-column: 780px;
+  container-type: inline-size;
+}
+
+.api-page .page-header,
+.api-page .row-item {
+  flex-wrap: wrap;
+}
+
+.api-actions,
+.api-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.api-state {
+  gap: 8px;
+  font-size: 0.85rem;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.api-model > svg,
+.api-page .row-item > svg {
+  color: var(--md-sys-color-outline);
+}
+
+.api-network {
+  align-items: flex-start;
+  padding-block: 14px;
+}
+
+.api-network .field {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+}
+
+.api-network .field:first-child,
+.api-create .settings-input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.api-network .settings-select {
+  min-width: 0;
+  width: 100%;
+  text-overflow: ellipsis;
+}
+
+.api-network .settings-input {
+  width: 100px;
+}
+
+.api-network p {
+  flex-basis: 100%;
+}
+
+.api-value {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.api-base {
+  font-size: 1rem;
+}
+
+.api-endpoint {
+  min-height: 0;
+  padding-block: 5px;
+}
+
+.api-endpoint .tag {
+  justify-content: center;
+  width: 52px;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.api-key-hint {
+  margin: 8px 2px;
+}
+
+.api-notice {
+  color: var(--md-sys-color-error);
+  font-size: 0.85rem;
+}
+
+.api-page .page-header + .api-notice {
+  margin-bottom: 12px;
+}
+
+@container (max-width: 520px) {
+  .api-page .page-scroll {
+    padding-inline: 14px;
+  }
+
+  .api-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .api-page .api-secret .row-item-main,
+  .api-page .api-model .row-item-main {
+    flex-basis: calc(100% - 40px);
+  }
+}

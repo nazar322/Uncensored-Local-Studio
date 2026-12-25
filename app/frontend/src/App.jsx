@@ -3,6 +3,7 @@ import Sidebar from "./components/Sidebar";
 import TopStatusBar from "./components/TopStatusBar";
 import Generator from "./components/Generator";
 import ModelManager from "./components/ModelManager";
+import ApiServer from "./components/ApiServer";
 import Settings from "./components/Settings";
 import TextChat from "./components/TextChat";
 import SpeechTranscriber from "./components/SpeechTranscriber";
@@ -18,6 +19,7 @@ const ROUTE_TO_TAB = {
   transcribe: "speech",
   voice: "tts",
   models: "models",
+  "api-server": "api",
   settings: "settings",
 };
 const TAB_TO_ROUTE = Object.fromEntries(Object.entries(ROUTE_TO_TAB).map(([route, tab]) => [tab, route]));
@@ -73,6 +75,7 @@ function App() {
 
   // Navigation
   const [activeTab, setActiveTab] = useState(() => readRoute().tab);
+  const [activeModelType, setActiveModelType] = useState("image");
 
   // Prompts
   const [prompt, setPrompt] = useState("");
@@ -812,6 +815,8 @@ function App() {
 
         <div style={{ display: activeTab === "models" ? "flex" : "none", flex: 1, flexDirection: "column", overflow: "hidden" }}>
           <ModelManager
+            activeModelType={activeModelType}
+            setActiveModelType={setActiveModelType}
             activeModel={activeModel}
             setActiveModel={setActiveModel}
             serverRunning={serverRunning}
@@ -827,6 +832,16 @@ function App() {
             textSettings={textSettings}
           />
         </div>
+
+        {activeTab === "api" && (
+          <ApiServer
+            showConfirm={showConfirm}
+            openTextModels={() => {
+              setActiveModelType("text");
+              setActiveTab("models");
+            }}
+          />
+        )}
 
         <div style={{ display: activeTab === "chat" ? "flex" : "none", flex: 1, flexDirection: "column", overflow: "hidden" }}>
           <TextChat
