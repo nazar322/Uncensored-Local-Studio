@@ -4,6 +4,7 @@ import ModelDialog from "./ModelDialog";
 import ModelOptimization from "./ModelOptimization";
 import { getModelProperties, modelDisplayName, saveModelProfile } from "../services/api";
 import { ContextEstimate, ContextSize, useLaunchPreview } from "./ContextSize";
+import { responseLimit } from "../utils/responseTokens";
 import { contextProfile } from "../utils/contextSize";
 
 const modes = { auto: "Automatic", global: "Global settings", custom: "Custom" };
@@ -63,7 +64,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
   const estimate = previewError ? <p role="alert">{previewError}</p>
     : <ContextEstimate plan={preview?.contextPlan} pending={pending} />;
   const budget = budgetInput === null ? -1 : Number(budgetInput);
-  const replyCap = globals?.responseTokenMode === "manual" ? (globals.maxTokens || 1024) : 4096;
+  const replyCap = responseLimit(globals);
   const validBudget = budgetInput === null || (Number.isInteger(budget) && budget > 0 && budget <= 2147483647);
   const budgetAvailable = preview?.supportsReasoningBudget !== false;
   const canSave = preview && !busy && validBudget && (budget === -1 || budgetAvailable);
@@ -122,7 +123,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
         !budgetAvailable ? <p className="model-hint">This backend does not support a reasoning budget.</p> :
         <p className="model-hint">Applies to the next message after saving. Unlimited removes the separate thinking limit.
           The reply limit still covers both thinking and the answer.</p>}
-      {validBudget && budget >= replyCap && <p className="model-hint">The reply limit is at most {replyCap.toLocaleString()} tokens. Choose a smaller budget to leave room for the answer.</p>}
+      {validBudget && replyCap != null && budget >= replyCap && <p className="model-hint">The reply limit is {replyCap.toLocaleString()} tokens. Choose a smaller budget to leave room for the answer.</p>}
     </div>
   );
   if (showOptimizer && info) {

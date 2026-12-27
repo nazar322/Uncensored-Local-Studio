@@ -184,6 +184,7 @@ function Generator({
       
       const temp = textSettings?.temperature || 0.7;
       const response = await chatWithLlm(messages, { temperature: temp, maxTokens: 128 });
+      if (!response.content.trim()) throw new Error("The text model did not return an expanded prompt.");
       let cleanResponse = response.content.trim();
       if (cleanResponse.startsWith('"') && cleanResponse.endsWith('"')) {
         cleanResponse = cleanResponse.slice(1, -1);

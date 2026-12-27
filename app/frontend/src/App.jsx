@@ -9,6 +9,7 @@ import TextChat from "./components/TextChat";
 import SpeechTranscriber from "./components/SpeechTranscriber";
 import TextToSpeech from "./components/TextToSpeech";
 import { cleanupCandidates, formatBytes, getCleanupCandidates, getDiagnostics, getHardwareSpecs, getHealth, getTelemetry, getBackendOptions, getBackendStatus, listGeneratedOutputs, listLlmConversations, saveLlmConversation, deleteLlmConversation, listSpeechTranscriptions, deleteSpeechTranscription, listTtsOutputs, deleteTtsOutput } from "./services/api";
+import { migrateResponseSettings, unlimitedResponse } from "./utils/responseTokens";
 import "./App.css";
 
 // Screens live in the URL hash (#/chat, #/chat/<id>, #/images, ...) so a refresh
@@ -151,8 +152,7 @@ function App() {
         return {
           ...parsed,
           enableThinking: parsed.enableThinking === true,
-          maxTokens: !parsed.maxTokens || (parsed.maxTokens === 384 && parsed.responseTokenMode !== "manual") ? 1024 : parsed.maxTokens,
-          responseTokenMode: parsed.responseTokenMode || "auto",
+          ...migrateResponseSettings(parsed),
         };
       } catch (_) {}
     }
@@ -164,8 +164,7 @@ function App() {
       enableThinking: false,
       // New performance settings
       gpuLayers: -1,
-      maxTokens: 1024,
-      responseTokenMode: "auto",
+      ...unlimitedResponse,
       topP: 0.95,
       topK: 40,
       minP: 0.05,

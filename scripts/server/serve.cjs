@@ -19,20 +19,13 @@ const { ggufDownloadPlan, applyGgufMetadata, downloadGgufParts } = require("./gg
 const { normalizeProfile, resolveSettings, parseTuning, availableTuning, commandText, workingProfile, invalid } = require("./llm-launch.cjs");
 const { repositorySource, catalogFor, selectedFiles } = require("./gguf-catalog.cjs");
 const { completionPayload, readSample, readOffload, sampleGpuMemory, optimize } = require("./llm-optimize.cjs");
-const { reasoningBudget, reasoningCapabilities, reasoningFields } = require("./llm-reasoning.cjs");
+const { reasoningBudget, reasoningCapabilities } = require("./llm-reasoning.cjs");
 const { contextMetadata } = require("./gguf-header.cjs");
 const { gpuBudgets, modelFit, planContext, nextLowerContext, recordActualContext } = require("./llm-context.cjs");
 const {
   NVIDIA_ARGS, parseNvidiaSmi, parseLlamaDeviceList, gpuName, gpuTelemetry, llamaDevices, backendGpus, deviceMemory, sharedGpu,
 } = require("./gpu.cjs");
 const { createApiServer, MANAGEMENT: API_SERVER_PATH } = require("./api-server.cjs");
-
-// HTTP keep-alive agent for llama-server (eliminates TCP handshake per request)
-const llmHttpAgent = new http.Agent({
-  keepAlive: true,
-  maxSockets: 1,
-  keepAliveMsecs: 30000,
-});
 
 const HF_MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 const hfModelCache = new Map();
@@ -4151,9 +4144,12 @@ function buildLlmLaunch(settings, backend, model, port) {
     "--threads", String(effective.threads),
     "--n-gpu-layers", String(effective.gpuLayers),
     "--parallel", "1",
+    // Missing max_tokens inherits the server's prediction budget. Override
+    // environment defaults so a chat cannot shift out its own history.
+    "--no-context-shift", "--n-predict", "-1",
     "--cache-type-k", String(effective.cacheTypeK),   // ✅ KV cache quantization K
     "--cache-type-v", String(effective.cacheTypeV),   // ✅ KV cache quantization V
-    "--ctx-checkpoints", "8",                // ✅ Context shifting recovery
+    "--ctx-checkpoints", "8",
     "--poll", "30",                          // ✅ More aggressive polling
     "--metrics",                             // ✅ Metrics endpoint for tuning
     "--batch-size", String(effective.batchSize),       // ✅ Prompt processing batch
@@ -4176,6 +4172,8 @@ function buildLlmLaunch(settings, backend, model, port) {
   
   // Keep the template available so each chat request can select its own effort.
   if (supports("--reasoning")) args.push("--reasoning", "auto");
+  // In b13415 reasoning_budget_tokens=-1 inherits this launch default.
+  if (effective.supportsReasoningBudget) args.push("--reasoning-budget", "-1");
   if (mmprojPath) {
     args.push("--mmproj", mmprojPath);
   }
@@ -5474,8 +5472,10 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     let data = "";
     let bytes = 0;
+    // A UTF-8 character in a long prompt or saved reply can cross TCP chunks.
+    req.setEncoding("utf8");
     req.on("data", chunk => {
-      bytes += chunk.length;
+      bytes += Buffer.byteLength(chunk);
       if (bytes > MAX_JSON_BODY_BYTES) {
         reject(new Error(`Request body is too large. Limit is ${Math.round(MAX_JSON_BODY_BYTES / (1024 * 1024))} MB.`));
         req.destroy();
@@ -5946,8 +5946,7 @@ const apiServer = createApiServer({
       port: PORT_LLM,
       model: llmReady && !optimizing ? llmSettings.apiModelId : null,
       actualContext: llmSettings.contextPlan?.actualTokens,
-      // ULS leaves llama.cpp context shifting off unless the launch environment enables it.
-      contextLimitsOutput: /^(?:0|false|off|no)?$/i.test(process.env.LLAMA_ARG_CONTEXT_SHIFT ?? ""),
+      contextLimitsOutput: true,
       loading: Boolean(llmProc && !llmReady && !optimizing),
       optimizing,
     };
@@ -6503,7 +6502,7 @@ function isOomError(msg) {
   return lower.includes("out of memory") ||
          lower.includes("failed to allocate") ||
          lower.includes("failed to initialize the context") ||
-         lower.includes("oom") ||
+         /\boom\b/.test(lower) ||
          lower.includes("not enough memory") ||
          lower.includes("allocation failed") ||
          lower.includes("failed to create context");
@@ -6550,7 +6549,7 @@ function getLastUserQuery(messages) {
 // Asks the loaded model whether the latest message needs a web search and, if so, for a
 // standalone query that resolves references to earlier turns ("what about its price?").
 // Returns "" when the model decides no search is needed, or null if planning failed.
-async function planWebSearchQuery(messages) {
+async function planWebSearchQuery(messages, signal) {
   const recent = messages
     .filter((message) => message?.role === "user" || message?.role === "assistant")
     .slice(-6)
@@ -6573,7 +6572,7 @@ async function planWebSearchQuery(messages) {
       max_tokens: 48,
       stream: false,
       chat_template_kwargs: { enable_thinking: false },
-    }, 30000);
+    }, 30000, signal);
     const raw = String(result?.choices?.[0]?.message?.content || "")
       .replace(/<think>[\s\S]*?<\/think>/g, "")
       .split("\n").map((line) => line.trim()).find(Boolean) || "";
@@ -6582,18 +6581,19 @@ async function planWebSearchQuery(messages) {
     if (/^none\.?$/i.test(query)) return "";
     return query.slice(0, 200);
   } catch (err) {
+    signal.throwIfAborted();
     console.warn("  [web-search] Query planning failed, using the last message:", err.message || err);
     return null;
   }
 }
 
-async function augmentMessagesWithWebSearch(messages, body) {
+async function augmentMessagesWithWebSearch(messages, body, signal) {
   if (body.useWeb !== true && body.use_web !== true) {
     return { messages, webSources: [], webContext: "" };
   }
   let query = String(body.webQuery || body.query || "").trim();
   if (!query) {
-    const planned = llmReady ? await planWebSearchQuery(messages) : null;
+    const planned = llmReady ? await planWebSearchQuery(messages, signal) : null;
     if (planned === "") return { messages, webSources: [], webContext: "", webSkipped: true };
     query = String(planned || getLastUserQuery(messages) || "").trim();
   }
@@ -6601,6 +6601,7 @@ async function augmentMessagesWithWebSearch(messages, body) {
   console.log(`  [web-search] Query: ${query}`);
 
   const result = await comprehensiveWebSearch(query, {
+    signal,
     timeFilter: body.timeFilter || body.time_filter || "any",
     resultLimit: body.webResultLimit || 5,
     fetchLimit: body.webFetchLimit || 3,
@@ -6625,127 +6626,42 @@ async function augmentMessagesWithWebSearch(messages, body) {
   };
 }
 
-async function doLlmChat(req, res, body, retryCount = 0) {
+async function doLlmChat(res, body) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const cancel = () => controller.abort();
+  res.once("close", cancel);
+  const stream = body.stream === true;
   try {
-    const isStream = body.stream === true;
-    const reasoning = reasoningFields(llmSettings, body.reasoning_effort);
-    const rawMessages = Array.isArray(body.messages) ? body.messages : [];
-    const webAugmentation = await augmentMessagesWithWebSearch(rawMessages, body);
-    const requestData = JSON.stringify({
-      model: llmSettings.model || "local-model",
-      messages: webAugmentation.messages,
-      ...reasoning,
-      temperature: Number.isFinite(Number(body.temperature)) ? Number(body.temperature) : 0.7,
-      max_tokens: Math.max(1, Math.min(4096, Number(body.max_tokens) || Number(body.maxTokens) || 1024)),
-      stream: isStream,
-      // New sampling parameters
-      top_p: Number.isFinite(Number(body.top_p)) ? Number(body.top_p) : 0.95,
-      top_k: Number.isFinite(Number(body.top_k)) ? Number(body.top_k) : 40,
-      min_p: Number.isFinite(Number(body.min_p)) ? Number(body.min_p) : 0.05,
-      repeat_penalty: Number.isFinite(Number(body.repeat_penalty)) ? Number(body.repeat_penalty) : 1.1,
-      frequency_penalty: Number.isFinite(Number(body.frequency_penalty)) ? Number(body.frequency_penalty) : 0.0,
-      presence_penalty: Number.isFinite(Number(body.presence_penalty)) ? Number(body.presence_penalty) : 0.0,
-      seed: Number.isInteger(Number(body.seed)) ? Number(body.seed) : undefined,
-      stop: Array.isArray(body.stop) ? body.stop : (body.stop ? [body.stop] : undefined),
-    });
-
-    if (isStream) {
-      const clientReq = http.request({
-        hostname: "127.0.0.1",
-        port: PORT_LLM,
-        path: "/v1/chat/completions",
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(requestData),
-        },
-        agent: llmHttpAgent,  // ✅ HTTP keep-alive: eliminates TCP handshake per turn
-      }, (clientRes) => {
-        if (clientRes.statusCode < 200 || clientRes.statusCode >= 300) {
-          let errorBody = "";
-          clientRes.setEncoding("utf8");
-          clientRes.on("data", (chunk) => { errorBody += chunk; });
-          clientRes.on("end", async () => {
-            let message = `Text backend returned HTTP ${clientRes.statusCode}`;
-            try {
-              message = JSON.parse(errorBody || "{}").error?.message || message;
-            } catch (_) {}
-            
-            if (isOomError(message) && retryCount === 0) {
-              try {
-                await retryLowerContext();
-                return doLlmChat(req, res, body, retryCount + 1);
-              } catch (retryErr) {
-                console.error("Failed OOM recovery retry:", retryErr);
-              }
-            }
-            json(res, clientRes.statusCode || 500, { ok: false, error: message });
-          });
-          return;
-        }
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache, no-transform",
-          "Connection": "keep-alive",
-          "X-Accel-Buffering": "no",
-          "X-Content-Type-Options": "nosniff",
-        });
-        const socket = res.socket || res.connection;
-        socket?.setNoDelay?.(true);
-        res.flushHeaders?.();
-        if (webAugmentation.webSources.length) {
-          res.write(`event: web_sources\ndata: ${JSON.stringify({ sources: webAugmentation.webSources })}\n\n`);
-        }
-        clientRes.on("data", (chunk) => res.write(chunk));
-        clientRes.on("end", () => res.end());
-        clientRes.on("error", (err) => res.destroy(err));
+    const { chatPayload, relayChat } = await import("./llm-chat.mjs");
+    signal.throwIfAborted();
+    const payload = chatPayload(body, llmSettings);
+    const web = await augmentMessagesWithWebSearch(payload.messages, body, signal);
+    const send = async request => {
+      signal.throwIfAborted();
+      const actual = llmSettings.contextPlan?.actualTokens;
+      if (actual) res.setHeader("X-ULS-Context-Size", actual);
+      return relayChat(res, {
+        payload: { ...request, messages: web.messages }, port: PORT_LLM,
+        stream, webSources: web.webSources, signal,
       });
-
-      clientReq.on("error", async (err) => {
-        console.error("LLM stream request error:", err);
-        if (isOomError(err.message) && retryCount === 0) {
-          try {
-            await retryLowerContext();
-            return doLlmChat(req, res, body, retryCount + 1);
-          } catch (retryErr) {
-            console.error("Failed OOM recovery retry:", retryErr);
-          }
-        }
-        if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: err.message }));
-        } else {
-          res.end();
-        }
-      });
-
-      clientReq.write(requestData);
-      clientReq.end();
-      res.on("close", () => {
-        if (!res.writableEnded && !clientReq.destroyed) clientReq.destroy();
-      });
-      return;
-    } else {
-      try {
-        const result = await requestJson(`http://127.0.0.1:${PORT_LLM}/v1/chat/completions`, JSON.parse(requestData), 300000);
-        if (webAugmentation.webSources.length) {
-          result.web_sources = webAugmentation.webSources;
-        }
-        return json(res, 200, result);
-      } catch (err) {
-        if (isOomError(err.message) && retryCount === 0) {
-          try {
-            await retryLowerContext();
-            return doLlmChat(req, res, body, retryCount + 1);
-          } catch (retryErr) {
-            console.error("Failed OOM recovery retry:", retryErr);
-          }
-        }
-        throw err;
-      }
+    };
+    try {
+      await send(payload);
+    } catch (err) {
+      if (signal.aborted || res.headersSent || !isOomError(err.message)) throw err;
+      // Retry only before the response starts, with the entire original input.
+      await retryLowerContext();
+      await send(chatPayload(body, llmSettings));
     }
   } catch (err) {
-    return json(res, jsonErrorStatus(err), { ok: false, error: err.message || String(err) });
+    if (signal.aborted || res.destroyed) return;
+    const error = err.message || String(err);
+    if (!res.headersSent) return json(res, jsonErrorStatus(err), { ok: false, error, contextTokens: err.contextTokens });
+    if (stream) res.end('data: ' + JSON.stringify({ error }) + '\n\n');
+    else res.end(JSON.stringify({ ok: false, error }));
+  } finally {
+    res.off("close", cancel);
   }
 }
 
@@ -6959,7 +6875,7 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     if (!body) return;
     if (!llmReady) return json(res, 409, { ok: false, error: "Load a text model before sending a message." });
     trackChat(res);
-    await doLlmChat(req, res, body);
+    await doLlmChat(res, body);
     return;
   }
 

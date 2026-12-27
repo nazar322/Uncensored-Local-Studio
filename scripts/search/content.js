@@ -113,6 +113,7 @@ async function fetchPageContent(rawUrl, options = {}, redirects = 0) {
         "Accept-Encoding": "gzip, deflate, br",
       },
       timeout: timeoutMs,
+      signal: options.signal,
     }, async (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects < 3) {
         res.resume();

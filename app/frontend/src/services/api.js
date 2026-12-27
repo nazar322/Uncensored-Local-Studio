@@ -1,5 +1,6 @@
 // Tauri API helper for desktop mode, falling back to HTTP/Mock in browser
 import { invoke } from "@tauri-apps/api/core";
+import { requestLimit, readChatStream } from "../../../shared/chat.mjs";
 
 // Helper to check if running inside Tauri desktop container
 export const isTauri = () => {
@@ -92,7 +93,9 @@ async function readJsonResponse(res, fallbackMessage = "The local server returne
     if (data.error === "Unknown API endpoint") {
       throw new Error("Restart the image generator so the local server loads the latest API.");
     }
-    throw new Error(data.error || `Request failed (HTTP ${res.status})`);
+    const error = new Error(data.error || `Request failed (HTTP ${res.status})`);
+    if (data.contextTokens) error.contextTokens = data.contextTokens;
+    throw error;
   }
   return data;
 }
@@ -483,16 +486,18 @@ export async function stopLlm() {
   return await readJsonResponse(res, "The local server returned an invalid text backend response.");
 }
 
-export async function chatWithLlm(messages, options = {}) {
-  const res = await fetch("/api/llm/chat", {
+function chatRequest(messages, options, stream) {
+  const maxTokens = requestLimit(options);
+  if (maxTokens === null) throw new Error("Enter a positive whole number of response tokens.");
+  return fetch("/api/llm/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    signal: options.signal,
     body: JSON.stringify({
-      messages,
+      messages, stream,
       reasoning_effort: options.reasoningEffort,
       temperature: options.temperature,
-      max_tokens: options.maxTokens,
-      // New sampling parameters
+      max_tokens: maxTokens,
       top_p: options.topP,
       top_k: options.topK,
       min_p: options.minP,
@@ -505,154 +510,30 @@ export async function chatWithLlm(messages, options = {}) {
       timeFilter: options.timeFilter || "any",
     }),
   });
+}
+
+export async function chatWithLlm(messages, options = {}) {
+  const res = await chatRequest(messages, options, false);
   const data = await readJsonResponse(res, "The local text model returned an invalid response.");
-  const content = data?.choices?.[0]?.message?.content;
-  if (!content) throw new Error("The text model returned an empty response.");
+  const choice = data.choices?.[0];
+  const { content, reasoning_content: reasoningContent } = choice?.message || {};
+  if (!content && !reasoningContent && !choice?.finish_reason) throw new Error("The text model returned an empty response.");
   return {
-    content,
-    usage: data?.usage || null
+    content: content || "", reasoningContent: reasoningContent || "",
+    usage: data.usage || null, timings: data.timings || null,
+    finishReason: choice?.finish_reason || null, webSources: data.web_sources || [],
   };
 }
 
-export async function streamChatWithLlm(messages, options = {}, onToken = () => {}) {
-  const fetchOpts = {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      messages,
-      reasoning_effort: options.reasoningEffort,
-      temperature: options.temperature,
-      max_tokens: options.maxTokens,
-      stream: true,
-      // New sampling parameters
-      top_p: options.topP,
-      top_k: options.topK,
-      min_p: options.minP,
-      repeat_penalty: options.repeatPenalty,
-      frequency_penalty: options.frequencyPenalty,
-      presence_penalty: options.presencePenalty,
-      seed: options.seed,
-      stop: options.stop,
-      useWeb: options.useWeb === true,
-      timeFilter: options.timeFilter || "any",
-    }),
-  };
-  if (options.signal) {
-    fetchOpts.signal = options.signal;
-  }
-  const res = await fetch("/api/llm/chat", fetchOpts);
-
-  if (!res.ok) {
-    const data = await readJsonResponse(res, `Chat request failed (HTTP ${res.status}).`);
-    throw new Error(data.error || `Chat request failed (HTTP ${res.status}).`);
-  }
+export async function streamChatWithLlm(messages, options = {}, onToken) {
+  const res = await chatRequest(messages, options, true);
+  if (!res.ok) await readJsonResponse(res, `Chat request failed (HTTP ${res.status}).`);
   if (!res.body) throw new Error("Streaming is not supported by this browser.");
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-  let content = "";
-  let reasoningContent = "";
-  let usage = null;
-  let timings = null;
-  let finishReason = null;
-  let webSources = [];
-
-  const normalizeTextDelta = (value) => {
-    if (typeof value === "string") return value;
-    if (Array.isArray(value)) {
-      return value.map((item) => {
-        if (typeof item === "string") return item;
-        if (typeof item?.text === "string") return item.text;
-        if (typeof item?.content === "string") return item.content;
-        return "";
-      }).join("");
-    }
-    if (value && typeof value === "object") {
-      if (typeof value.text === "string") return value.text;
-      if (typeof value.content === "string") return value.content;
-    }
-    return "";
-  };
-
-  const consumeEvent = (eventText) => {
-    const data = eventText
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n")
-      .trim();
-    if (!data || data === "[DONE]") return data === "[DONE]";
-
-    const eventName = eventText
-      .split(/\r?\n/)
-      .find((line) => line.startsWith("event:"))
-      ?.slice(6)
-      .trim();
-    let parsed;
-    try {
-      parsed = JSON.parse(data);
-    } catch (err) {
-      console.warn("Failed to parse EventStream JSON:", eventText, err);
-      return false;
-    }
-    if (parsed.error) {
-      throw new Error(typeof parsed.error === "string" ? parsed.error : parsed.error.message || "The text model returned a streaming error.");
-    }
-    if (eventName === "web_sources") {
-      webSources = parsed.sources || [];
-      return false;
-    }
-    const choice = parsed.choices?.[0];
-    const token = normalizeTextDelta(
-      choice?.delta?.content ??
-      choice?.message?.content ??
-      choice?.text ??
-      parsed.content ??
-      parsed.response
-    );
-    const reasoningToken = normalizeTextDelta(
-      choice?.delta?.reasoning_content ??
-      choice?.delta?.reasoning ??
-      choice?.delta?.thinking ??
-      choice?.message?.reasoning_content ??
-      parsed.reasoning_content
-    );
-    if (choice?.finish_reason) finishReason = choice.finish_reason;
-
-    if (token || reasoningToken) {
-      content += token;
-      reasoningContent += reasoningToken;
-      onToken(token, content, reasoningToken, reasoningContent);
-    }
-    if (parsed.usage) usage = parsed.usage;
-    if (parsed.timings) timings = parsed.timings;
-    return false;
-  };
-
-  let finished = false;
-  try {
-    while (!finished) {
-      const { done, value } = await reader.read();
-      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-
-      const events = buffer.split(/\r?\n\r?\n/);
-      buffer = events.pop() || "";
-      for (const eventText of events) {
-        if (consumeEvent(eventText)) {
-          finished = true;
-          break;
-        }
-      }
-      if (done) break;
-    }
-
-    if (!finished && buffer.trim()) consumeEvent(buffer);
-    if (!content && !reasoningContent) throw new Error("The text model returned an empty streamed response.");
-    return { content, reasoningContent, usage, timings, finishReason, webSources };
-  } finally {
-    reader.releaseLock();
-  }
+  const contextSize = Number(res.headers.get("X-ULS-Context-Size"));
+  return readChatStream(res.body, {
+    onToken,
+    onProgress: progress => options.onProgress?.(progress, contextSize),
+  });
 }
 
 export async function searchWeb(query, options = {}) {

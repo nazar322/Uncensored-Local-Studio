@@ -6,6 +6,7 @@ import {
   getLlmBackends,
   getLlmStats,
   getLlmStatus,
+  launchSettings,
   benchmarkLlm,
   stopLlm,
   downloadBackend,
@@ -13,8 +14,9 @@ import {
   getBackendOptions,
 } from "../services/api";
 import { THEMES } from "../themes";
-import { GlobalContextSize } from "./ContextSize";
+import { GlobalContextSize, MaxResponseTokens } from "./ContextSize";
 import { contextTokens } from "../utils/contextSize";
+import { responseLimit } from "../utils/responseTokens";
 import "../styles/settings.css";
 
 const ASPECT_RATIOS = [
@@ -237,23 +239,22 @@ function Settings({
     }
   }, [textSettings]);
 
-  const EDITABLE_TEXT_KEYS = [
-    "systemPrompt", "contextSize", "temperature", "responseTokenMode", 
-    "maxTokens", "seed", "performanceProfile", "threads", 
-    "gpuLayers", "batchSize", "cacheTypeK", "cacheTypeV", "preferredBackend"
-  ];
-
   const contextSize = contextTokens(pendingTextSettings.contextSize ?? 0);
-  const hasPendingChanges = textSettings && pendingTextSettings && EDITABLE_TEXT_KEYS.some(key => {
-    if (key === "contextSize") return contextSize !== (textSettings.contextSize ?? 0);
-    return pendingTextSettings[key] !== textSettings[key];
-  });
+  const maxTokens = responseLimit(pendingTextSettings);
+  const invalidTokens = contextSize === null || maxTokens === null;
+  const nextSettings = { ...pendingTextSettings, contextSize, maxTokens: maxTokens ?? null };
+  const launchChanged = Object.keys(launchSettings()).some(key =>
+    nextSettings[key] !== (key === "contextSize" ? textSettings?.contextSize ?? 0 : textSettings?.[key]));
+  const hasPendingChanges = invalidTokens || launchChanged ||
+    ["systemPrompt", "temperature", "responseTokenMode", "maxTokens", "seed"].some(key => nextSettings[key] !== textSettings?.[key]);
 
   const handleSaveTextSettings = async () => {
-    if (contextSize === null) return;
+    if (invalidTokens) return;
     try {
-      setTextSettings({ ...pendingTextSettings, contextSize });
-      if (llmStatus.ready) {
+      setTextSettings(nextSettings);
+      if (!launchChanged) {
+        showAlert({ title: "Text settings saved", message: "Changes apply to the next message." });
+      } else if (llmStatus.ready) {
         await stopLlm();
         setLlmStatus((prev) => ({ ...prev, ready: false, running: false }));
         showAlert({
@@ -816,7 +817,6 @@ function Settings({
 
   // ─── Text Settings ───
   const renderTextSettings = () => {
-    const tokenMode = pendingTextSettings.responseTokenMode || "auto";
     const maxThreads = specs?.cpu_cores_logical || 16;
     const gpuLayersValue = pendingTextSettings.gpuLayers === -1 ? 50 : pendingTextSettings.gpuLayers;
 
@@ -859,34 +859,11 @@ function Settings({
               onChange={(e) => updateTextSetting("temperature", parseFloat(e.target.value))}
             />
           </SettingRow>
-          <SettingRow
-            title="Max response tokens"
-            description={tokenMode === "auto"
-              ? "Auto adjusts length to the context window (recommended)"
-              : "Manual uses the token limit below"}
-          >
-            <Choice
-              label="Max response tokens"
-              value={tokenMode}
-              options={[
-                { id: "auto", label: "Auto" },
-                { id: "manual", label: "Manual" },
-              ]}
-              onSelect={(mode) => updateTextSetting("responseTokenMode", mode)}
-            />
-          </SettingRow>
-          {tokenMode === "manual" && (
-            <SettingRow title="Token limit" description="Maximum tokens for thinking and the final answer combined">
-              <Slider
-                label="Token limit"
-                value={pendingTextSettings.maxTokens || 1024}
-                min={64}
-                max={4096}
-                step={64}
-                onChange={(e) => updateTextSetting("maxTokens", parseInt(e.target.value))}
-              />
-            </SettingRow>
-          )}
+          <li className="row-item settings-context">
+            <MaxResponseTokens settings={pendingTextSettings}
+              contextSize={llmStatus.ready && !launchChanged ? llmStatus.settings?.contextSize : contextSize}
+              onChange={values => setPendingTextSettings(prev => ({ ...prev, ...values }))} />
+          </li>
           <SettingRow
             title="Seed"
             description="-1 is random. A fixed number repeats the same reply"
@@ -979,12 +956,14 @@ function Settings({
             <div className="settings-savebar-text">
               <div className="settings-savebar-title">Unsaved text settings</div>
               <div className="settings-savebar-meta">
-                {contextSize === null ? "Enter a valid context size before saving." : llmStatus.ready
+                {contextSize === null ? "Enter a valid context size before saving."
+                  : maxTokens === null ? "Enter a valid response limit before saving."
+                  : !launchChanged ? "Changes apply to the next message." : llmStatus.ready
                   ? "Saving unloads the running text model to apply the changes."
                   : "Changes apply the next time a model loads."}
               </div>
             </div>
-            <button type="button" className="btn btn-primary" disabled={contextSize === null} onClick={handleSaveTextSettings}>
+            <button type="button" className="btn btn-primary" disabled={invalidTokens} onClick={handleSaveTextSettings}>
               Save and apply
             </button>
           </div>

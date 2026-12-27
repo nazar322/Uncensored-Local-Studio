@@ -52,12 +52,14 @@ async function comprehensiveWebSearch(query, options = {}) {
   const cached = readCache(cacheDir, cacheKey, options.ttlMs);
   if (cached) return { ...cached, cached: true };
 
-  const results = await webSearch(trimmed, { limit: resultLimit, timeFilter: options.timeFilter });
+  const results = await webSearch(trimmed, { limit: resultLimit, timeFilter: options.timeFilter, signal: options.signal });
   const fetched = await Promise.allSettled(results.slice(0, fetchLimit).map((result) => fetchPageContent(result.url, {
+    signal: options.signal,
     timeoutMs: options.timeoutMs,
     maxBytes: options.maxBytes,
   })));
 
+  options.signal?.throwIfAborted();
   const sources = results.map((result, index) => {
     const page = fetched[index]?.status === "fulfilled" ? fetched[index].value : null;
     const title = page?.title || result.title;

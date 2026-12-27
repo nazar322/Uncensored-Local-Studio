@@ -2,17 +2,17 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown } from "lucide-react";
 import { launchSettings, listLlmModels, modelDisplayName, previewLlm } from "../services/api";
 import { CONTEXT_PRESETS, MIN_CONTEXT, MAX_CONTEXT, contextChoice, contextTokens, tokenCount } from "../utils/contextSize";
+import { RESPONSE_PRESETS, responseLimit } from "../utils/responseTokens";
 import "../styles/context-size.css";
 
-export function ContextSize({ value, onChange, globalValue, suggested }) {
+function TokenPicker({ value, onChange, globalValue, suggested, choice, tokens, response = false }) {
   const id = useId();
   const input = useRef(null);
   const focusManual = useRef(false);
-  const choice = contextChoice(value);
-  const tokens = contextTokens(value);
   const inherited = globalValue !== undefined;
   const manual = choice === "custom";
-  const initialTokens = (tokens ?? globalValue) || suggested || CONTEXT_PRESETS[0].tokens;
+  const presets = response ? RESPONSE_PRESETS : CONTEXT_PRESETS;
+  const initialTokens = (tokens ?? globalValue) || suggested || (response ? "" : presets[0].tokens);
 
   useEffect(() => {
     if (manual && focusManual.current) {
@@ -23,7 +23,7 @@ export function ContextSize({ value, onChange, globalValue, suggested }) {
   }, [manual]);
 
   const option = (key, label, caption, next) => (
-    <label key={key} className="context-option" title={typeof next === "number" && next > 0 ? `${caption} tokens` : undefined}>
+    <label key={key} className="context-option" title={typeof next === "number" && next > 0 ? `${tokenCount(next)} tokens` : undefined}>
       <input type="radio" name={id} checked={choice === key} onChange={() => {
         if (key === "custom") focusManual.current = true;
         onChange(next);
@@ -37,7 +37,7 @@ export function ContextSize({ value, onChange, globalValue, suggested }) {
     <div className="context-picker">
       <div role="radiogroup" aria-labelledby={id}>
         <div className="context-heading">
-          <span className="row-item-title" id={id}>Context size</span>
+          <span className="row-item-title" id={id}>{response ? "Max response tokens" : "Context size"}</span>
           {inherited ? (
             <label className="context-inherit">
               <input type="radio" name={id} checked={choice === "global"} onChange={() => onChange(undefined)} />
@@ -45,24 +45,47 @@ export function ContextSize({ value, onChange, globalValue, suggested }) {
             </label>
           ) : tokens > 0 && <strong>{tokenCount(tokens)} tokens</strong>}
         </div>
-        <div className="context-options">
-          {option("auto", "Auto", "By model", 0)}
-          {CONTEXT_PRESETS.map(({ tokens: count, label }) => option(label, label, tokenCount(count), count))}
+        <div className={response ? "context-options response-options" : "context-options"}>
+          {response ? option("unlimited", "Unlimited", "No additional token limit", null)
+            : option("auto", "Auto", "By model", 0)}
+          {presets.map(({ tokens: count, label }) => option(label, label, tokenCount(count) + (response ? " tokens" : ""), count))}
           {option("custom", "Custom", "Enter value", String(initialTokens))}
         </div>
       </div>
       {manual && <div className="context-manual">
-        <label htmlFor={id + "-tokens"}>Context tokens</label>
-        <input id={id + "-tokens"} ref={input} type="number" inputMode="numeric" min={MIN_CONTEXT}
-          max={MAX_CONTEXT} step={1} value={value} aria-invalid={tokens === null}
+        <label htmlFor={id + "-tokens"}>{response ? "Response tokens" : "Context tokens"}</label>
+        <input id={id + "-tokens"} ref={input} type={response ? "text" : "number"} inputMode="numeric"
+          {...(!response && { min: MIN_CONTEXT, max: MAX_CONTEXT, step: 1 })} value={value} aria-invalid={tokens === null}
           aria-describedby={id + "-range"} onChange={e => onChange(e.target.value)} />
         <span id={id + "-range"} role={tokens === null ? "alert" : undefined}>
-          {tokens === null ? `Enter a whole number from ${tokenCount(MIN_CONTEXT)} to ${tokenCount(MAX_CONTEXT)}.`
+          {response ? (tokens === null && "Enter a positive whole number of tokens.")
+            : tokens === null ? `Enter a whole number from ${tokenCount(MIN_CONTEXT)} to ${tokenCount(MAX_CONTEXT)}.`
             : `${tokenCount(MIN_CONTEXT)}–${tokenCount(MAX_CONTEXT)} tokens`}
         </span>
       </div>}
     </div>
   );
+}
+
+export function ContextSize(props) {
+  return <TokenPicker {...props} choice={contextChoice(props.value)} tokens={contextTokens(props.value)} />;
+}
+
+export function MaxResponseTokens({ settings, contextSize, onChange }) {
+  const tokens = responseLimit(settings);
+  const choice = settings.responseTokenMode === "preset"
+    ? RESPONSE_PRESETS.find(p => p.tokens === tokens)?.label : settings.responseTokenMode;
+  return <>
+    <TokenPicker response value={settings.maxTokens} tokens={tokens} choice={choice} onChange={value => onChange({
+      responseTokenMode: value === null ? "unlimited" : typeof value === "string" ? "custom" : "preset",
+      maxTokens: value,
+    })} />
+    <p className="row-item-meta">Unlimited lets the model finish naturally within the remaining context. Limits include thinking and the final answer.</p>
+    {contextSize > 0 && tokens >= contextSize && <p className="context-warning" role="status">
+      <AlertTriangle size={15} aria-hidden="true" />
+      The context holds {tokenCount(contextSize)} tokens in total. Only the space left after the prompt is available for the reply.
+    </p>}
+  </>;
 }
 
 // A preview belongs only to the exact draft it checked. A slow response must

@@ -12,7 +12,9 @@ import {
   stopLlm,
 } from "../services/api";
 import { exportChatToPdf, getChatPdfTitle } from "../utils/exportChatToPdf";
-import { createChatGeneration, generationForChat } from "../utils/chatGeneration";
+import { completionStats, createChatGeneration, generationForChat, LONG_MESSAGE_CHARS } from "../utils/chatGeneration";
+import { responseLimit } from "../utils/responseTokens";
+import { tokenCount } from "../utils/contextSize";
 import katex from "katex";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import "katex/dist/katex.min.css";
@@ -24,6 +26,10 @@ function effortLabel(level) {
 }
 
 // Some models emit reasoning even if it was not requested.
+const startTags = ["<|channel|>thought", "<|think|>", "<|thought|>", "<think>", "<thinking>", "<thought>"];
+const endTags = ["<|channel|>model", "<|turn>model", "<|im_start|>model", "</think>", "</thinking>", "</thought>", "<|/think|>", "<|/thought|>"];
+const tagOverlap = Math.max(...[...startTags, ...endTags].map(tag => tag.length)) - 1;
+
 const processMessageContent = (rawText, apiReasoning = "") => {
   if (typeof rawText !== "string") {
     return { content: rawText, reasoning: apiReasoning || "" };
@@ -40,9 +46,6 @@ const processMessageContent = (rawText, apiReasoning = "") => {
     .replace(/<\|think\|>|<\|thought\|>|<think>|<thinking>|<thought>/g, "")
     .replace(/<\|\/think\|>|<\|\/thought\|>|<\/think>|<\/thinking>|<\/thought>/g, "")
     .trim();
-
-  const startTags = ["<|channel|>thought", "<|think|>", "<|thought|>", "<think>", "<thinking>", "<thought>"];
-  const endTags = ["<|channel|>model", "<|turn>model", "<|im_start|>model", "</think>", "</thinking>", "</thought>", "<|/think|>", "<|/thought|>"];
 
   let startIdx = -1;
   let matchedStartTag = "";
@@ -122,8 +125,8 @@ const messageContainsImage = (message) => (
 function estimateTokens(text) {
   const value = String(text || "").trim();
   if (!value) return 0;
-  const wordCount = value.split(/\s+/).filter(Boolean).length;
-  return Math.max(wordCount, Math.ceil(value.length / 4));
+  // Temporary meter only, replaced by llama.cpp prompt progress and usage.
+  return Math.ceil(value.length / 4);
 }
 
 function estimateMessageTokens(message) {
@@ -132,6 +135,105 @@ function estimateMessageTokens(message) {
     : message.content;
   return estimateTokens(text);
 }
+
+const formatGenerationTime = (seconds) => {
+  const value = Number(seconds) || 0;
+  if (value < 1) return `${Math.round(value * 1000)} ms`;
+  return `${value.toFixed(value < 10 ? 2 : 1)} s`;
+};
+
+function generationWarning(stats, thinkingOnly) {
+  if (!stats) return null;
+  if (stats.error) return "Response interrupted. " + stats.error;
+  if (stats.status !== "complete" && stats.maxTokens > stats.availableTokens) {
+    const remaining = stats.availableTokens === 1 ? "1 token remains" : tokenCount(stats.availableTokens) + " tokens remain";
+    return "Only " + remaining + " after the prompt. The reply will stop when the context is full.";
+  }
+  if (stats.contextFull) return "Context window full. Start a new chat or increase Context size to make more room.";
+  if (stats.truncated) return thinkingOnly
+    ? "The model reached the response limit while thinking. Reduce the reasoning budget or increase Max response tokens."
+    : "Response limit reached. Increase Max response tokens or ask the model to continue.";
+  return null;
+}
+
+// Old messages, including large documents and tables, stay unchanged while
+// the active reply streams.
+const ChatMessage = React.memo(function ChatMessage({ message }) {
+  const stats = message.generationStats;
+  const { content: displayContent, reasoning: displayReasoning } = message.role === "assistant"
+    ? processMessageContent(message.content, message.reasoning) : message;
+  const hasDisplayContent = Array.isArray(displayContent)
+    ? displayContent.length > 0
+    : Boolean(String(displayContent || "").trim());
+
+  const warning = generationWarning(stats, displayReasoning && !hasDisplayContent);
+  return (
+    <div className={`chat-message-row ${message.role === "user" ? "user" : "ai"}`}>
+      <span className="sr-only">{message.role === "user" ? "You said:" : "Assistant said:"}</span>
+      <div className="chat-bubble-wrap">
+        {message.role === "assistant" && displayReasoning && (
+          <ChatThinkingSection
+            reasoning={displayReasoning}
+            timeElapsed={Number(message.thinkingDuration) || 0}
+            isComplete={!stats || stats.status === "complete"}
+          />
+        )}
+        {(hasDisplayContent || message.error) && (
+          <div className={`chat-bubble ${message.error ? "error" : ""}`}>
+            {Array.isArray(displayContent) ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                {displayContent.map((item, idx) => {
+                  if (item.type === "text") return <MarkdownRenderer key={idx} content={item.text} />;
+                  if (item.type === "image_url") return (
+                    <img key={idx} src={item.image_url.url} alt="Attached image"
+                      style={{ maxWidth: "240px", maxHeight: "180px", objectFit: "contain", borderRadius: "8px", marginTop: "4px" }}
+                    />
+                  );
+                  return null;
+                })}
+              </div>
+            ) : (
+              stats?.status === "streaming" && displayContent.length > LONG_MESSAGE_CHARS
+                ? <div style={{ whiteSpace: "pre-wrap" }}>{displayContent}</div>
+                : <MarkdownRenderer content={displayContent} />
+            )}
+          </div>
+        )}
+        {message.role === "assistant" && Array.isArray(message.webSources) && message.webSources.length > 0 && (
+          <div className="chat-sources">
+            <div className="chat-sources-title">
+              <Globe2 size={13} aria-hidden="true" />
+              <span>Sources</span>
+            </div>
+            {message.webSources.map((source, sourceIndex) => (
+              <a key={`${source.url}-${sourceIndex}`} href={source.url} target="_blank" rel="noreferrer">
+                [{source.index || sourceIndex + 1}] {source.title || source.url}
+              </a>
+            ))}
+          </div>
+        )}
+
+        {message.role === "assistant" && stats && !message.error && (
+          <>
+            {warning && <div className="chat-generation-warning" role="status">{warning}</div>}
+            <div className={`chat-generation-stats ${stats.status}`}>
+              {stats.status === "starting" ? (
+                <><LoaderCircle size={12} className="progress-spinner" /> {stats.web ? "Searching the web…" : stats.vision ? "Reading the image…" : "Thinking…"}</>
+              ) : stats.status === "streaming" ? (
+                <><Zap size={12} aria-hidden="true" /> {stats.tokensPerSecond.toFixed(1)} tok/s</>
+              ) : (
+              <>{tokenCount(stats.tokens ?? 0)} tokens · {formatGenerationTime(stats.seconds)}
+                  {stats.finishReason === "stop" && " · EOS or stop sequence"}
+                  {stats.finishReason === "cancelled" && " · Stopped by user"}
+                  {stats.reasoningEffort && ` · Think ${effortLabel(stats.reasoningEffort)}`}</>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+});
 
 function TextChat({ 
   specs, 
@@ -153,12 +255,6 @@ function TextChat({
   sidebarVisible = true,
   onToggleSidebar
 }) {
-  const formatGenerationTime = (seconds) => {
-    const value = Number(seconds) || 0;
-    if (value < 1) return `${Math.round(value * 1000)} ms`;
-    return `${value.toFixed(value < 10 ? 2 : 1)} s`;
-  };
-
   const [models, setModels] = useState([]);
   const [status, setStatus] = useState({ ready: false, running: false, settings: {} });
   const [selectedModel, setSelectedModel] = useState("");
@@ -178,7 +274,8 @@ function TextChat({
     return pendingReply ? [...history, pendingReply] : history;
   }, [conversation, pendingReply]);
   const contextUsed = useMemo(() => {
-    if (pendingReply) return generation.promptTokens;
+    if (pendingReply) return (pendingReply.generationStats.promptTokens ?? generation.promptTokens)
+      + pendingReply.generationStats.tokens;
     return messages.at(-1)?.generationStats?.contextTokens ?? messages.reduce((sum, message) =>
       sum + estimateMessageTokens(message) + estimateTokens(message.reasoning), 0);
   }, [messages, pendingReply, generation]);
@@ -202,17 +299,6 @@ function TextChat({
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-
-  const getAutoMaxResponseTokens = (promptTokens, thinkingEnabled) => {
-    const contextLimit = Number(status.settings?.contextSize || textSettings?.contextSize || 4096);
-    const safetyBuffer = thinkingEnabled ? 768 : 512;
-    const preferredMinimum = thinkingEnabled ? 512 : 256;
-    const available = contextLimit - promptTokens - safetyBuffer;
-    if (available <= 0) return 64;
-    return clamp(available, Math.min(preferredMinimum, available), 4096);
-  };
-  
   const bottomRef = useRef(null);
   const textareaRef = useRef(null);
   const completedDownloadRef = useRef("");
@@ -613,22 +699,30 @@ function TextChat({
     const { signal } = request;
 
     try {
-      let assistantText = "";
-      let rawAssistantText = "";
-      let assistantReasoning = "";
       let streamedTokens = 0;
       let firstTokenAt = null;
       let thinkingStartedAt = null;
       let thinkingEndedAt = null;
-      let thinkingDuration = 0;
-
-      const effectiveMaxTokens = textSettings?.responseTokenMode === "manual"
-        ? (textSettings.maxTokens || 1024)
-        : getAutoMaxResponseTokens(promptTokenEstimate, thinkingEnabled);
+      let tagTail = "";
+      let promptTokens = promptTokenEstimate;
+      let contextSize = status.settings?.contextSize;
+      let availableTokens;
+      const maxTokens = responseLimit(textSettings);
 
       const response = await streamChatWithLlm(requestMessages, {
         temperature: textSettings?.temperature || 0.7,
-        maxTokens: effectiveMaxTokens,
+        maxTokens,
+        onProgress: ({ total }, actualContext) => {
+          if (!total) return;
+          contextSize = actualContext || contextSize;
+          promptTokens = total;
+          availableTokens = contextSize > total ? contextSize - total : undefined;
+          const current = request.getSnapshot();
+          if (current.generationStats.promptTokens === total) return;
+          request.update({ ...current, generationStats: {
+            ...current.generationStats, promptTokens, availableTokens, maxTokens, web: false,
+          } });
+        },
         topP: textSettings?.topP,
         topK: textSettings?.topK,
         minP: textSettings?.minP,
@@ -638,42 +732,27 @@ function TextChat({
         useWeb: useWebSearch,
         timeFilter: webTimeFilter,
         signal,
-      }, (_token, fullText, _reasoningToken, fullReasoning) => {
+      }, (token, fullText, reasoningToken, fullReasoning) => {
         const now = performance.now();
-        if (streamedTokens === 0) {
-          firstTokenAt = now;
+        firstTokenAt ??= now;
+        streamedTokens++;
+        // Keep raw deltas here. Parse inline thinking tags only on rendered
+        // frames and at commit, never rescan the whole reply on every token.
+        if (reasoningToken) thinkingStartedAt ??= now;
+        if (token && !thinkingEndedAt) {
+          const recent = tagTail + token;
+          if (!thinkingStartedAt && startTags.some(tag => recent.includes(tag))) thinkingStartedAt = now;
+          if (thinkingStartedAt && (fullReasoning || endTags.some(tag => recent.includes(tag)))) thinkingEndedAt = now;
+          tagTail = recent.slice(-tagOverlap);
         }
-        streamedTokens += 1;
-        const generationSeconds = firstTokenAt
-          ? Math.max(0.05, (now - firstTokenAt) / 1000)
-          : Math.max(0.05, (now - requestStartedAt) / 1000);
-        
-        rawAssistantText = fullText;
-        const processed = processMessageContent(fullText, fullReasoning);
-        assistantText = processed.content;
-        assistantReasoning = processed.reasoning;
-
-        // Calculate thinking duration
-        if (processed.reasoning && !thinkingStartedAt) {
-          thinkingStartedAt = now;
-        }
-        if (processed.content && thinkingStartedAt && !thinkingEndedAt) {
-          thinkingEndedAt = now;
-          thinkingDuration = (thinkingEndedAt - thinkingStartedAt) / 1000;
-        }
-        const currentThinkingDuration = thinkingEndedAt 
-          ? thinkingDuration 
-          : (thinkingStartedAt ? (now - thinkingStartedAt) / 1000 : 0);
-
         request.update({
           role: "assistant",
-          content: processed.content,
-          reasoning: processed.reasoning,
-          thinkingDuration: currentThinkingDuration,
+          content: fullText,
+          reasoning: fullReasoning,
+          thinkingDuration: thinkingStartedAt ? ((thinkingEndedAt ?? now) - thinkingStartedAt) / 1000 : 0,
           generationStats: {
-            status: "streaming",
-            tokens: streamedTokens,
-            tokensPerSecond: streamedTokens / generationSeconds,
+            status: "streaming", tokens: streamedTokens, promptTokens, availableTokens, maxTokens,
+            tokensPerSecond: streamedTokens / Math.max(0.05, (now - firstTokenAt) / 1000),
             seconds: (now - requestStartedAt) / 1000,
           },
         });
@@ -681,48 +760,37 @@ function TextChat({
       signal.throwIfAborted();
 
       const completedAt = performance.now();
-      let finalThinkingDuration = thinkingDuration;
-      if (thinkingStartedAt && !thinkingEndedAt) {
-        thinkingEndedAt = completedAt;
-        finalThinkingDuration = (thinkingEndedAt - thinkingStartedAt) / 1000;
-      }
-
-      const exactTokens = Number(response.timings?.predicted_n) || streamedTokens;
+      const counts = completionStats(response, { promptTokens, streamedTokens, contextSize, maxTokens });
       const backendTotalMs = Number(response.timings?.prompt_ms || 0) + Number(response.timings?.predicted_ms || 0);
-      const exactSeconds = backendTotalMs > 0
-        ? backendTotalMs / 1000
-        : (completedAt - requestStartedAt) / 1000;
-      const exactTokensPerSecond = Number(response.timings?.predicted_per_second)
-        || (exactTokens / Math.max(0.001, exactSeconds));
-      const processed = processMessageContent(response.content || rawAssistantText || assistantText, response.reasoningContent || assistantReasoning);
-      const completionTokens = Math.max(exactTokens, estimateTokens(processed.content) + estimateTokens(processed.reasoning));
-      const generationStats = {
-        status: "complete",
-        tokens: exactTokens,
-        contextTokens: Math.max(Number(response.usage?.total_tokens) || 0, promptTokenEstimate + completionTokens),
-        tokensPerSecond: exactTokensPerSecond,
-        seconds: exactSeconds,
-        reasoningEffort,
-        finishReason: response.finishReason || null,
-        truncated: response.finishReason === "length",
-      };
-      
+      const seconds = (backendTotalMs || completedAt - requestStartedAt) / 1000;
       const finalMessages = [...nextMessages, {
         role: "assistant",
-        content: processed.content,
-        reasoning: processed.reasoning,
-        thinkingDuration: finalThinkingDuration,
-        generationStats,
-        webSources: response.webSources || [],
+        ...processMessageContent(response.content, response.reasoningContent),
+        thinkingDuration: thinkingStartedAt ? ((thinkingEndedAt ?? completedAt) - thinkingStartedAt) / 1000 : 0,
+        generationStats: {
+          status: "complete", ...counts, seconds, reasoningEffort,
+          tokensPerSecond: Number(response.timings?.predicted_per_second) || counts.tokens / Math.max(0.001, seconds),
+        },
+        webSources: response.webSources,
       }];
       saveConversationState(convId, finalMessages, modelName);
     } catch (err) {
-      if (signal.aborted) {
-        const reply = request.getStoppedReply();
-        if (reply) saveConversationState(convId, [...nextMessages, reply], modelName);
-      } else {
-        const finalMessages = [...nextMessages, { role: "assistant", content: `Error: ${err.message}`, error: true }];
-        saveConversationState(convId, finalMessages, modelName);
+      const reply = signal.aborted ? request.getStoppedReply() : request.getSnapshot();
+      if (reply?.content || reply?.reasoning) {
+        saveConversationState(convId, [...nextMessages, {
+          ...reply,
+          ...processMessageContent(reply.content, reply.reasoning),
+          generationStats: {
+            ...reply.generationStats, status: "complete", finishReason: signal.aborted ? "cancelled" : "error",
+            contextTokens: (reply.generationStats.promptTokens ?? promptTokenEstimate) + reply.generationStats.tokens,
+            error: signal.aborted ? undefined : err.message,
+          },
+        }], modelName);
+      } else if (!signal.aborted) {
+        saveConversationState(convId, [...nextMessages, {
+          role: "assistant", content: "Error: " + err.message, error: true,
+          generationStats: { status: "complete", finishReason: "error", contextTokens: err.contextTokens },
+        }], modelName);
       }
     } finally {
       request.dispose();
@@ -764,8 +832,8 @@ function TextChat({
   const modelLabel = status.ready && status.settings?.model
     ? modelDisplayName(status.settings.model)
     : "Select model";
-  const contextMax = status.settings?.contextSize || 4096;
-  const contextPercent = Math.min(100, Math.round((contextUsed / contextMax) * 100));
+  const contextMax = status.settings?.contextSize;
+  const contextPercent = contextMax ? Math.min(100, Math.round((contextUsed / contextMax) * 100)) : 0;
   const composerPlaceholder = chatGeneration && !pendingReply
     ? "Generating a reply in another chat…"
     : status.ready ? "Ask anything" : "Select a model to start chatting";
@@ -1011,6 +1079,7 @@ function TextChat({
               </button>
               <div
                 className="chat-context"
+                hidden={!contextMax}
                 title={`Context used: ${contextUsed} / ${contextMax} tokens`}
                 aria-label={`Context used: ${contextPercent}%`}
               >
@@ -1036,89 +1105,9 @@ function TextChat({
               onScroll={handleMessagesScroll}
             >
               <div className="chat-thread">
-                {messages.map((message, index) => {
-                  const processed = processMessageContent(
-                    Array.isArray(message.content) ? "" : (message.content || ""),
-                    message.reasoning || ""
-                  );
-                  const displayContent = Array.isArray(message.content) ? message.content : processed.content;
-                  const displayReasoning = processed.reasoning;
-                  const hasDisplayContent = Array.isArray(displayContent)
-                    ? displayContent.length > 0
-                    : Boolean(String(displayContent || "").trim());
-
-                  return (
-                    <div
-                      key={`${message.role}-${index}`}
-                      className={`chat-message-row ${message.role === "user" ? "user" : "ai"}`}
-                    >
-                      <span className="sr-only">{message.role === "user" ? "You said:" : "Assistant said:"}</span>
-                      <div className="chat-bubble-wrap">
-                        {message.role === "assistant" && displayReasoning && (
-                          <ChatThinkingSection
-                            reasoning={displayReasoning}
-                            timeElapsed={Number(message.thinkingDuration) || 0}
-                            isComplete={!message.generationStats || message.generationStats.status === "complete"}
-                          />
-                        )}
-                        {(hasDisplayContent || message.error) && (
-                          <div className={`chat-bubble ${message.error ? "error" : ""}`}>
-                            {Array.isArray(displayContent) ? (
-                              <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                                {displayContent.map((item, idx) => {
-                                  if (item.type === "text") return <MarkdownRenderer key={idx} content={item.text} />;
-                                  if (item.type === "image_url") return (
-                                    <img key={idx} src={item.image_url.url} alt="Attached image"
-                                      style={{ maxWidth: "240px", maxHeight: "180px", objectFit: "contain", borderRadius: "8px", marginTop: "4px" }}
-                                    />
-                                  );
-                                  return null;
-                                })}
-                              </div>
-                            ) : (
-                              <MarkdownRenderer content={displayContent} />
-                            )}
-                          </div>
-                        )}
-                        {message.role === "assistant" && Array.isArray(message.webSources) && message.webSources.length > 0 && (
-                          <div className="chat-sources">
-                            <div className="chat-sources-title">
-                              <Globe2 size={13} aria-hidden="true" />
-                              <span>Sources</span>
-                            </div>
-                            {message.webSources.map((source, sourceIndex) => (
-                              <a key={`${source.url}-${sourceIndex}`} href={source.url} target="_blank" rel="noreferrer">
-                                [{source.index || sourceIndex + 1}] {source.title || source.url}
-                              </a>
-                            ))}
-                          </div>
-                        )}
-
-                        {message.role === "assistant" && message.generationStats && !message.error && (
-                          <>
-                            {message.generationStats.truncated && (
-                              <div className="chat-generation-warning">
-                                {displayReasoning && !hasDisplayContent
-                                  ? "The model reached the reply limit while thinking. Try a lower reasoning level or a smaller reasoning budget."
-                                  : 'Response reached the token limit. Ask "continue" or increase Max response tokens.'}
-                              </div>
-                            )}
-                            <div className={`chat-generation-stats ${message.generationStats.status}`}>
-                              {message.generationStats.status === "starting" ? (
-                                <><LoaderCircle size={12} className="progress-spinner" /> {message.generationStats.web ? "Searching the web…" : message.generationStats.vision ? "Reading the image…" : "Thinking…"}</>
-                              ) : message.generationStats.status === "streaming" ? (
-                                <><Zap size={12} aria-hidden="true" /> {message.generationStats.tokensPerSecond.toFixed(1)} tok/s</>
-                              ) : (
-                                <>{message.generationStats.tokens} tokens · {formatGenerationTime(message.generationStats.seconds)}
-                                  {message.generationStats.reasoningEffort && ` · Think ${effortLabel(message.generationStats.reasoningEffort)}`}</>
-                              )}
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
+                {messages.map((message, index) => (
+                  <ChatMessage key={index} message={message} />
+                ))}
               </div>
               <div ref={bottomRef} />
             </div>

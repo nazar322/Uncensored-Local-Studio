@@ -89,7 +89,7 @@ Use the current text model in an OpenAI-compatible client while keeping the ULS 
 
 For example, if a model trained with 131,072 tokens runs with a 32,768-token window, the context fields report `32768`. ULS reads the running slot's `meta.n_ctx` or the slot size recorded at load time. The training length stays in `meta.n_ctx_train`.
 
-With context shifting off, input and output share that window. The output ceiling is the smaller of the window and any separate output limit reported by the backend. The prompt reduces the space left for a reply. With context shifting enabled, ULS only publishes an explicit output limit.
+ULS launches llama.cpp with context shifting off. Input and output share one window. The output ceiling is the smaller of the window and any separate output limit reported by the backend. The prompt reduces the space left for a reply. The studio's **Max response tokens** setting applies to chat in ULS. External clients can select their own limits.
 
 Refresh the client's model list after reloading a model with a different window. ARX uses the detected size for new profiles. For an existing profile, select **Use 32K (From API)** or the corresponding detected size and save the profile.
 
@@ -164,13 +164,27 @@ The launch API accepts `contextSize` of `0` (Auto) or 512–1,048,576 in global 
 
 </details>
 
+### Max response tokens
+
+In **Settings → Text generation → Max response tokens**, choose how many tokens the model can generate for **thinking and the final answer combined**. Select **Save and apply** to use the setting on the next message. Changing this limit does not reload the model.
+
+- **Unlimited** (default) lets the model finish naturally within the remaining context. Generation ends at the model's end token, a stop sequence, **Stop**, or the end of the window.
+- **1K, 2K, 4K, 8K, 16K, 32K, 64K, 128K and 256K** set a maximum. Each K is 1,024 tokens. The model may finish earlier.
+- **Custom** accepts a positive whole number of tokens. If fewer tokens fit, the remaining space determines how far the model can go.
+
+**Context size** still defaults to **Auto**. llama.cpp counts the full input, including system instructions, history, the current message, template tokens, documents, images and web results. In a 262,144-token window with 204,800 input tokens, Unlimited and 128K both leave room for up to 57,344 generated tokens. The 16K preset allows up to 16,384.
+
+If the input fills or exceeds the window, ULS shows an error and keeps the chat intact. If the window fills during generation, ULS saves the partial reply and marks the context as full. It does not discard earlier turns to continue generating. Start a new chat, shorten the input or increase **Context size**. If you hit only the response limit, you can increase it or ask the model to continue while space remains.
+
+Existing Auto response settings migrate to Unlimited. Saved manual limits become the matching preset or Custom. For the studio endpoint `POST /api/llm/chat`, omit `max_tokens` for Unlimited or send a positive integer as `max_tokens` or `maxTokens`. Both streaming and single JSON responses use the same limit.
+
 ### Reasoning in chat
 
 Use **Think** beside the message box to set the effort for the next message. ULS remembers the choice per model on this device. The loaded chat template determines the options. Qwen4 offers **Off**, **Low**, **High** and **XHigh**. Other templates may offer **Off** and **On**, or hide the control entirely.
 
 **Model properties → Advanced → Reasoning budget** defaults to **Unlimited** in every launch mode. To limit the tokens a model spends thinking, select **Token limit**, enter a positive whole number and **Save**. The change applies to the next message without a reload. **Off** skips thinking.
 
-Thinking and the final answer share the context window and **Settings → Text generation → Max response tokens**. If a model runs out of space before it answers, reduce the effort or set a smaller thinking budget.
+The reasoning budget limits only thinking. Even with Unlimited reasoning, thinking uses part of the [response limit](#max-response-tokens) and the remaining context. If the model runs out of room before it answers, reduce the effort or set a smaller thinking budget.
 
 ### Optimize a text model
 

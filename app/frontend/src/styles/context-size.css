@@ -25,6 +25,8 @@
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 6px;
 }
+.response-options { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.response-options .context-option:first-child { grid-column: span 2; }
 .context-picker label.context-option {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -71,7 +73,7 @@
 .context-picker label:has(:focus-visible) { outline: 2px solid var(--md-sys-color-primary); outline-offset: 2px; }
 .context-picker input[type="radio"]:focus-visible { outline: none; }
 .context-manual { margin-top: 10px; font-size: .83rem; }
-.context-manual input[type="number"] {
+.context-manual input {
   min-width: 0;
   width: 9em;
   max-width: 100%;
@@ -117,8 +119,11 @@
   margin: 7px 0 0;
   line-height: 1.45;
 }
-.context-estimate p.context-warning {
+.settings-context > .context-warning, .context-estimate p.context-warning {
   display: flex;
+  font-size: .8rem;
+  margin: 0;
+  line-height: 1.45;
   align-items: flex-start;
   gap: 7px;
   color: var(--md-sys-color-on-surface);
@@ -132,6 +137,11 @@
   .context-picker label.context-option { padding: 9px 5px; display: flex; justify-content: center; gap: 6px; }
   .context-option small { display: none; }
 }
+@container (max-width: 40rem) {
+  .response-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .context-picker .response-options label.context-option { display: grid; justify-content: start; padding-inline: 10px; }
+  .response-options small { display: block; white-space: normal; }
+}
 @container (max-width: 31rem) {
   .context-estimate dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .context-pending { min-height: 6.75rem; }
@@ -139,6 +149,10 @@
 @container (max-width: 28rem) {
   .context-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .context-picker label.context-option { justify-content: flex-start; padding-inline: 12px; }
+}
+@container (max-width: 17rem) {
+  .response-options { grid-template-columns: minmax(0, 1fr); }
+  .response-options .context-option:first-child { grid-column: auto; }
 }
 @container (max-width: 14rem) {
   .context-options, .context-estimate dl, .context-pending { grid-template-columns: minmax(0, 1fr); }

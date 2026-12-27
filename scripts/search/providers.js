@@ -17,18 +17,19 @@ function stripTags(value) {
   return decodeHtml(String(value || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim());
 }
 
-function requestText(url, timeoutMs = 12000) {
+function requestText(url, signal) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, {
       headers: {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       },
-      timeout: timeoutMs,
+      timeout: 12000,
+      signal,
     }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
-        resolve(requestText(new URL(res.headers.location, url).toString(), timeoutMs));
+        resolve(requestText(new URL(res.headers.location, url).toString(), signal));
         return;
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -91,7 +92,7 @@ async function searchDuckDuckGo(query, options = {}) {
   });
   const df = normalizeTimeFilter(options.timeFilter);
   if (df) params.set("df", df);
-  const html = await requestText(`https://html.duckduckgo.com/html/?${params.toString()}`);
+  const html = await requestText(`https://html.duckduckgo.com/html/?${params.toString()}`, options.signal);
   return parseDuckDuckGoHtml(html, limit);
 }
 
