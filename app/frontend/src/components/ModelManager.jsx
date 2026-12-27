@@ -393,10 +393,18 @@ const COREML_MODEL_LIBRARY = [
   },
 ];
 
-const getHardwareTier = (specs) => {
+function imageDevice(data, backendType, options) {
+  const type = !backendType || backendType === "auto" ? options?.defaultBackendType : backendType;
+  if (type === "cuda") return data.gpus?.find(g => g.cuda_index === 0);
+  const index = type === "vulkan" ? options?.vulkanDeviceIndex ?? 0 : 0;
+  return data.gpus?.find(g => g.index === index);
+}
+
+const getHardwareTier = (specs, type, backendType, options) => {
   if (!specs) return "Low";
   const ram = Number(specs.ram_total_gb) || 0;
-  const vram = Number(specs.gpu_vram_gb) || 0;
+  const vram = Number(type === "text" ? specs.llm_usable_vram_gb ?? specs.gpu_vram_gb
+    : specs.gpus?.length ? imageDevice(specs, backendType, options)?.vram_total_gb : specs.gpu_vram_gb) || 0;
 
   if (vram >= 12 || (vram >= 8 && ram >= 32)) {
     return "High";
@@ -987,7 +995,11 @@ function ModelManager({
       return;
     }
 
-    const freeVramGb = Number(telemetry.vram_total_gb - telemetry.vram_used_gb) || 0;
+    // The image server targets one device (cuda0 for CUDA). The aggregate
+    // used by the sidebar cannot be used to approve an image checkpoint.
+    const device = imageDevice(telemetry, constraints.backendType, backendOptions);
+    const freeVramGb = telemetry.gpus?.length ? device?.vram_free_gb
+      : telemetry.vram_free_gb ?? (telemetry.vram_total_gb - telemetry.vram_used_gb);
     const modelSizeGb = totalSizeBytes / (1024 ** 3);
     const hasNvidiaGpu = Boolean(telemetry.gpu_name && telemetry.gpu_name.toLowerCase().includes("nvidia"));
     
@@ -995,12 +1007,12 @@ function ModelManager({
 
     if (hasNvidiaGpu && !isCpuOnlyBackend && modelInfo.backendType !== "openvino-npu" && modelInfo.format !== "CoreML") {
       const safetyMarginGb = 0.8;
-      if (modelSizeGb + safetyMarginGb > freeVramGb) {
+      if (Number.isFinite(freeVramGb) && modelSizeGb + safetyMarginGb > freeVramGb) {
         setVramWarning({
           modelId,
           modelSizeGb,
           freeVramGb,
-          totalVramGb: telemetry.vram_total_gb,
+          totalVramGb: device?.vram_total_gb ?? telemetry.vram_total_gb,
         });
         return;
       }
@@ -1547,7 +1559,7 @@ function ModelManager({
     }))
     .filter((section) => section.items.length > 0);
 
-  const systemTier = getHardwareTier(specs);
+  const systemTier = getHardwareTier(specs, activeModelType, constraints.backendType, backendOptions);
   const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.userAgent || navigator.platform || "");
   const defaultFitLabel = isMac ? "Fits your Mac" : "Fits your PC";
 

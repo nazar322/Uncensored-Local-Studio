@@ -31,10 +31,25 @@ function readSample(response) {
 // Read only sizing information. MoE auto-fit can offload every dense layer
 // while keeping many expert tensors on the CPU. Don't treat those as full layers.
 function readOffload(line, placement) {
-  const split = line.match(/(\d+) layers \((\d+) overflowing\)/);
-  if (split) placement.fullLayers = Math.max(0, Number(split[1]) - Number(split[2]));
+  const split = line.match(/(\d+) layers \(\s*(\d+) overflowing\)/);
+  if (split) {
+    const id = line.match(/\b(?:CUDA|Vulkan|SYCL|HIP|ROCm)\d+\b/i)?.[0] || "gpu";
+    placement.byDevice ??= {};
+    placement.byDevice[id] = Math.max(0, Number(split[1]) - Number(split[2]));
+    placement.fullLayers = Object.values(placement.byDevice).reduce((sum, n) => sum + n, 0);
+  }
   const offload = line.match(/offloaded (\d+)\/(\d+) layers to GPU/i);
   if (offload) placement.offloaded = Number(offload[1]);
+}
+
+function sampleGpuMemory(devices) {
+  // A partial sum would understate the peak. Even an incomplete sample
+  // can identify a device under pressure.
+  const complete = devices.length && devices.every(d => Number.isFinite(d.usedMiB));
+  return {
+    vramMiB: complete ? Math.round(devices.reduce((sum, d) => sum + d.usedMiB, 0)) : null,
+    lowMemory: devices.some(d => d.freeMiB != null && d.freeMiB < 256),
+  };
 }
 
 function candidates(base, { cores, logical, fit, lazy }, placement = {}) {
@@ -51,7 +66,9 @@ function candidates(base, { cores, logical, fit, lazy }, placement = {}) {
   const balanced = { batchSize: 256, ubatchSize: 128 };
   const margin = fit && gpuLayers === -1 && !ownsMargin;
   const full = placement.fullLayers ?? placement.offloaded;
-  const fixed = !cpu && !ownsMargin && !ownsPlacement && base.backendKey !== "sycl" && full > 1;
+  // A fixed layer count cannot reproduce a fitted multi-device tensor split.
+  const multiGpu = base.contextPlan?.gpuMemory?.length > 1 || Object.keys(placement.byDevice || {}).length > 1;
+  const fixed = !multiGpu && !cpu && !ownsMargin && !ownsPlacement && base.backendKey !== "sycl" && full > 1;
   return [
     { id: "balanced", label: "Physical cores", changes: { ...defaults, ...balanced } },
     { id: "throughput", label: margin ? "GPU fit" : "Larger batch", changes: {
@@ -84,7 +101,8 @@ function summarize(row) {
     row[key] = median(samples.map(sample => sample[key]));
   }
   row.peakRamMiB = Math.max(...row.runs.map(run => run.peakRamMiB));
-  row.peakVramMiB = Math.max(...row.runs.map(run => run.peakVramMiB || 0)) || null;
+  const peaks = row.runs.map(run => run.peakVramMiB).filter(Number.isFinite);
+  row.peakVramMiB = peaks.length ? Math.max(...peaks) : null;
   const pressure = row.runs.some(run => run.lowMemory);
   if (pressure) row.error = "Insufficient memory headroom.";
 }
@@ -164,4 +182,4 @@ async function optimize({ base, hardware, build, measure, signal, state }) {
   };
 }
 
-module.exports = { completionPayload, readSample, readOffload, candidates, pickWinner, optimize };
+module.exports = { completionPayload, readSample, readOffload, sampleGpuMemory, candidates, pickWinner, optimize };

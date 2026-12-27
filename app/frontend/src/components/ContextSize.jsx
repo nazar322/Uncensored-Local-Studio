@@ -116,6 +116,10 @@ export function ContextEstimate({ plan, pending }) {
         {cache?.recurrentLayers > 0 && <div><dt>Recurrent state</dt>
           <dd>{cache.recurrentBytes == null ? "Unknown" : memory(cache.recurrentBytes)}</dd></div>}
       </dl>
+      {plan.gpuMemory?.length > 1 && <p>
+        Usable VRAM after reserves · {plan.gpuMemory.map(g => g.id + " " + memory(g.usableBytes)).join(" · ")}.
+        {" "}The actual split depends on which layers fit on each GPU.
+      </p>}
       {allocatedTokens > tokens && <p>llama.cpp rounds the allocation up to {tokenCount(allocatedTokens)} tokens.</p>}
       {warnings?.map(warning => <p key={warning} className="context-warning">
         <AlertTriangle size={15} aria-hidden="true" />{warning}

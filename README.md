@@ -135,6 +135,16 @@ Open **Models → Text → ⋯ → Model properties** next to an installed model
 - **Restore last working settings** brings back the last successful launch profile. **Reset** restores the model's default mode and clears the reasoning limit. Save to keep either change.
 - **Custom → Advanced → Additional llama.cpp arguments** accepts flags listed under **Supported arguments**. For example, `--fit-target 1024` asks llama.cpp to leave 1,024 MiB of GPU memory free when fitting. Separate flags with spaces or line breaks. ULS validates the values and manages model paths, networking and flags with dedicated controls.
 
+### GPU monitoring
+
+The sidebar shows system RAM and combined VRAM usage. With multiple GPUs, select the device name to see each card's index, used and free memory, utilization and temperature. A dash means the driver did not report that value. ULS uses one NVIDIA query for all cards and falls back to a single llama.cpp device list when needed.
+
+The sidebar reports the physical cards visible to `nvidia-smi`. Text model previews and Optimize use the devices reported by the selected llama.cpp backend. For example, setting `CUDA_VISIBLE_DEVICES=1` before starting ULS can leave both cards in the sidebar while the CUDA backend uses just the second card as `CUDA0`. UUIDs from `nvidia-smi -L` can also be used.
+
+Each GPU has its own memory space. Two 16 GiB cards can hold parts of the same model, but a layer or buffer still has to fit on its assigned device. Keep GPU layers on Auto to let llama.cpp choose the split. The model preview lists usable memory after reserves in logical device order. For example, `--fit-target 1024,1536` requests different margins on the first and second devices.
+
+`GET /api/telemetry` and `GET /api/hardware-specs` retain the existing summary fields and expose a `gpus` array. Memory fields ending in `_gb` use binary units. Per-card missing values are `null`. When `vram_partial` is true, each memory total includes only the available readings for that field. Free VRAM can be less than total minus used because the driver reserves memory.
+
 ### Context size
 
 The context window holds the prompt, conversation history, attachments, thinking and final answer. In **Settings → Text generation → Context size**, choose **Auto**, a preset (**8K**, **16K**, **32K**, **64K**, **128K**, **256K**, **512K** or **1M**) or **Custom** for any whole number from 512 to 1,048,576 tokens.
@@ -148,7 +158,7 @@ To override the window for one model, open **Model properties → Custom → Per
 
 ULS reads the training context from GGUF metadata and estimates memory for the weights, selected vision projector, key and value caches at their respective precisions, and recurrent state. For Qwen4, the estimate includes the indexer cache and discounts the Engram tensor only when on-demand reads are enabled.
 
-ULS reserves 1,536 MiB of available RAM and a default GPU margin of 1,024 MiB, then leaves 25% of the remaining cache budget for runtime variation. Previews of a loaded model reuse the pre-load memory reading. Missing context or cache metadata limits Auto to at most 4,096 tokens.
+ULS reserves 1,536 MiB of available RAM and a default margin of 1,024 MiB per GPU (minimum estimate of 768 MiB per device), then leaves 25% of the remaining cache budget for runtime variation. Previews of a loaded model reuse the pre-load memory reading. Missing context or cache metadata limits Auto to at most 4,096 tokens.
 
 The launch API accepts `contextSize` of `0` (Auto) or 512–1,048,576 in global settings and Custom overrides. `POST /api/llm/preview` returns `effective.contextPlan` with the requested, native, automatic and planned lengths, memory estimates in bytes and warnings. After loading, `GET /api/llm/status` reports the backend's per-slot length in `settings.contextSize` when available.
 

@@ -636,16 +636,8 @@ function App() {
     async function updateTelemetry() {
       try {
         const stats = await getTelemetry();
-        setTelemetry((prev) => (
-          prev.cpu_usage === stats.cpu_usage &&
-          prev.ram_used_gb === stats.ram_used_gb &&
-          prev.ram_total_gb === stats.ram_total_gb &&
-          prev.gpu_name === stats.gpu_name &&
-          prev.vram_used_gb === stats.vram_used_gb &&
-          prev.vram_total_gb === stats.vram_total_gb
-            ? prev
-            : stats
-        ));
+        // Individual devices can change while aggregate VRAM stays flat.
+        setTelemetry(prev => JSON.stringify(prev) === JSON.stringify(stats) ? prev : stats);
       } catch (err) {
         // Telemetry errors ignored
       }

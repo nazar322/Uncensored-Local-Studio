@@ -1,5 +1,5 @@
 import React, { memo, useMemo, useRef, useState, useEffect } from "react";
-import { Image, Box, Mic, Settings, Trash2, AudioLines, SquarePen, PanelLeftClose, Search, X, ChevronRight, Server } from "lucide-react";
+import { Image, Box, Mic, Settings, Trash2, AudioLines, SquarePen, PanelLeftClose, Search, X, ChevronRight, ChevronUp, Server } from "lucide-react";
 import BrandMark from "./BrandMark";
 
 const SIDEBAR_MIN = 200;
@@ -24,6 +24,70 @@ function formatGb(value) {
   const number = Number(value);
   if (!Number.isFinite(number) || number <= 0) return "--";
   return number.toFixed(number >= 10 ? 0 : 1);
+}
+
+function vramGb(value) {
+  if (!Number.isFinite(value)) return "—";
+  return value > 0 && value < 0.1 ? "<0.1" : String(Number(value.toFixed(1)));
+}
+
+function DeviceMonitor({ specs, telemetry }) {
+  const gpus = telemetry?.gpus || [];
+  const multiple = gpus.length > 1;
+  const gpuName = gpus.length ? telemetry.gpu_name : specs.gpu_name;
+  const deviceName = gpuName && !gpuName.startsWith("Loading") && gpuName !== "Unavailable" ? gpuName : specs.cpu_name;
+  const showVram = gpus.length > 0 || (!telemetry?.gpus && telemetry?.vram_total_gb > 0);
+  const used = gpus.some(g => g.vram_used_gb == null) ? null : telemetry?.vram_used_gb;
+  const total = gpus.some(g => g.vram_total_gb == null) ? null : telemetry?.vram_total_gb;
+  const summary = <>
+    <span className="sidebar-device-avatar" aria-hidden="true">
+      {(gpus[0]?.name || deviceName || "PC").replace(/^Apple\s+/i, "").slice(0, 2).toUpperCase()}
+    </span>
+    <span className="sidebar-device-data">
+      <span className="sidebar-device-title">
+        <span className="sidebar-device-name">{deviceName}</span>
+        {multiple && <ChevronUp size={15} aria-hidden="true" />}
+      </span>
+      <span className="sidebar-device-stats">
+        {showVram && <span>VRAM {vramGb(used)}/{vramGb(total)} GB</span>}
+        <span>RAM {formatGb(telemetry?.ram_used_gb)}/{formatGb(telemetry?.ram_total_gb || specs.ram_total_gb)} GB</span>
+      </span>
+    </span>
+  </>;
+  const title = [specs.cpu_name, gpuName, specs.os_name].join(" · ");
+  if (!multiple) return <div className="sidebar-device" title={title}>{summary}</div>;
+  return <>
+    <button type="button" className="sidebar-device" popoverTarget="gpu-monitor" title={title}>
+      {summary}
+    </button>
+    <section id="gpu-monitor" className="gpu-monitor" popover="auto" aria-label="GPU monitor">
+      <div className="gpu-monitor-header">
+        <strong>GPU monitor</strong>
+        <button type="button" className="sidebar-icon-btn" popoverTarget="gpu-monitor" popoverTargetAction="hide"
+          aria-label="Close GPU monitor"><X size={16} /></button>
+      </div>
+      {gpus.map(gpu => (
+        <div className="gpu-reading" key={gpu.uuid || gpu.type + gpu.index}>
+          <div className="gpu-reading-title" title={gpu.uuid || undefined}>
+            <span>GPU {gpu.index}</span>
+            <strong>{gpu.name}</strong>
+          </div>
+          <div className="gpu-reading-metrics">
+            <span>VRAM {vramGb(gpu.vram_used_gb)} / {vramGb(gpu.vram_total_gb)} GB</span>
+            <span>{gpu.vram_free_gb == null ? "Free —" : vramGb(gpu.vram_free_gb) + " GB free"}</span>
+          </div>
+          <div className="gpu-reading-track" aria-hidden="true">
+            {gpu.vram_total_gb > 0 && gpu.vram_used_gb != null &&
+              <span style={{ width: Math.min(100, 100 * gpu.vram_used_gb / gpu.vram_total_gb) + "%" }} />}
+          </div>
+          <div className="gpu-reading-metrics">
+            <span>Utilization {gpu.utilization_gpu == null ? "—" : gpu.utilization_gpu + "%"}</span>
+            <span>Temperature {gpu.temperature_gpu == null ? "—" : gpu.temperature_gpu + " °C"}</span>
+          </div>
+        </div>
+      ))}
+    </section>
+  </>;
 }
 
 function toTime(value) {
@@ -269,7 +333,6 @@ function Sidebar({
   ];
 
   const isNewChatActive = activeTab === "chat" && !activeConversationId;
-  const deviceName = specs.gpu_name && !specs.gpu_name.startsWith("Loading") ? specs.gpu_name : specs.cpu_name;
   const hasResults = sections.some((section) => section.items.length > 0);
 
   return (
@@ -392,15 +455,7 @@ function Sidebar({
           <Settings size={20} aria-hidden="true" />
           <span>Settings</span>
         </div>
-        <div className="sidebar-device" title={`${specs.cpu_name} · ${specs.gpu_name} · ${specs.os_name}`}>
-          <span className="sidebar-device-avatar" aria-hidden="true">
-            {(deviceName || "PC").replace(/^Apple\s+/i, "").slice(0, 2).toUpperCase()}
-          </span>
-          <span className="sidebar-device-name">{deviceName}</span>
-          <span className="sidebar-device-stats">
-            {formatGb(telemetry?.ram_used_gb)}/{formatGb(telemetry?.ram_total_gb || specs.ram_total_gb)} GB
-          </span>
-        </div>
+        <DeviceMonitor specs={specs} telemetry={telemetry} />
       </div>
     </aside>
   );

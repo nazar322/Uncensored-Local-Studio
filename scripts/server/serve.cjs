@@ -18,10 +18,13 @@ const {
 const { ggufDownloadPlan, applyGgufMetadata, downloadGgufParts } = require("./gguf-download.cjs");
 const { normalizeProfile, resolveSettings, parseTuning, availableTuning, commandText, workingProfile, invalid } = require("./llm-launch.cjs");
 const { repositorySource, catalogFor, selectedFiles } = require("./gguf-catalog.cjs");
-const { completionPayload, readSample, readOffload, optimize } = require("./llm-optimize.cjs");
+const { completionPayload, readSample, readOffload, sampleGpuMemory, optimize } = require("./llm-optimize.cjs");
 const { reasoningBudget, reasoningCapabilities, reasoningFields } = require("./llm-reasoning.cjs");
 const { contextMetadata } = require("./gguf-header.cjs");
-const { planContext, nextLowerContext, recordActualContext } = require("./llm-context.cjs");
+const { gpuBudgets, modelFit, planContext, nextLowerContext, recordActualContext } = require("./llm-context.cjs");
+const {
+  NVIDIA_ARGS, parseNvidiaSmi, parseLlamaDeviceList, gpuName, gpuTelemetry, llamaDevices, backendGpus, deviceMemory, sharedGpu,
+} = require("./gpu.cjs");
 const { createApiServer, MANAGEMENT: API_SERVER_PATH } = require("./api-server.cjs");
 
 // HTTP keep-alive agent for llama-server (eliminates TCP handshake per request)
@@ -68,18 +71,16 @@ const BACKEND_PATHS = {
 let BACKEND_PATH = "";
 const backendSupportsFlags = {};
 const backendValidationErrors = {};
+// One startup sample also selects the initial Windows image backend. All
+// API requests reuse this sample or the subsequent background measurements.
+const nvSmiPath = "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe";
+const nvSmi = osPlatform === "win32" && fs.existsSync(nvSmiPath) ? nvSmiPath : "nvidia-smi";
+const nvOptions = { encoding: "utf8", windowsHide: true, timeout: 4000 };
+const initialNv = ["win32", "linux"].includes(osPlatform) ? spawnSync(nvSmi, NVIDIA_ARGS, nvOptions) : null;
+let nvidiaMissing = !initialNv || initialNv.error?.code === "ENOENT";
+let nvidiaSample = { sampledAt: Date.now(), devices: parseNvidiaSmi(initialNv?.stdout) };
 if (osPlatform === "win32") {
-  let hasNvidia = false;
-  try {
-    execSync("nvidia-smi", { stdio: "ignore" });
-    hasNvidia = true;
-  } catch (_) {
-    const commonPath = "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe";
-    if (fs.existsSync(commonPath)) {
-      hasNvidia = true;
-    }
-  }
-
+  const hasNvidia = nvidiaSample.devices.length > 0;
   if (hasNvidia && fs.existsSync(BACKEND_PATHS.cuda)) {
     BACKEND_PATH = BACKEND_PATHS.cuda;
   } else if (fs.existsSync(BACKEND_PATHS.cpu)) {
@@ -492,7 +493,7 @@ function updateCoreMLLoadProgress(output) {
 let lastCpuSample = null;
 let cachedGpuInfo = null;
 let cachedBackendOptions = null;
-let cachedVramInfo = null;
+let llamaSample = null;
 
 function roundGb(bytes) {
   return Math.round((bytes / (1024 ** 3)) * 100) / 100;
@@ -586,7 +587,10 @@ function detectLinuxGpuFromSysfs() {
     for (const entry of entries) {
       const vendorFile = path.join(pciDir, entry, "vendor");
       const deviceFile = path.join(pciDir, entry, "device");
-      if (!fs.existsSync(vendorFile)) continue;
+      const classFile = path.join(pciDir, entry, "class");
+      if (!fs.existsSync(vendorFile) || !fs.existsSync(classFile)) continue;
+      // Vendor alone also matches Intel host bridges and audio controllers.
+      if (!fs.readFileSync(classFile, "utf8").startsWith("0x03")) continue;
       const vendor = fs.readFileSync(vendorFile, "utf8").trim();
       let device = "";
       try { device = fs.readFileSync(deviceFile, "utf8").trim(); } catch (_) {}
@@ -611,6 +615,8 @@ function isVirtualOrSoftwareGpu(name) {
          lowercase.includes("microsoft basic render") ||
          lowercase.includes("citrix") ||
          lowercase.includes("software rasterizer") ||
+         lowercase.includes("llvmpipe") ||
+         lowercase.includes("swiftshader") ||
          lowercase.includes("virtualbox") ||
          lowercase.includes("vmware");
 }
@@ -659,144 +665,22 @@ function getPreferredVulkanBackendName() {
   return cachedPreferredVulkanBackend;
 }
 
-let cachedLlamaCudaGpu = null;
-let cachedLlamaCudaGpuChecked = false;
-function detectLlamaCudaGpu() {
-  if (cachedLlamaCudaGpuChecked) return cachedLlamaCudaGpu;
-  cachedLlamaCudaGpuChecked = true;
-
-  const backendPath = osPlatform === "win32"
-    ? LLM_BACKEND_PATHS.winCuda
-    : osPlatform === "linux"
-      ? LLM_BACKEND_PATHS.linuxCuda
-      : "";
-  if (!backendPath || !fs.existsSync(backendPath)) return null;
-
-  try {
-    const result = spawnSync(backendPath, ["--list-devices"], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 10000,
-      maxBuffer: 1024 * 1024,
-    });
-    const output = `${result.stdout || ""}\n${result.stderr || ""}`;
-    const devices = [];
-    const devicePattern = /CUDA\d+\s*:\s*(.+?)\s+\(([\d.]+)\s+MiB(?:,\s*([\d.]+)\s+MiB free)?\)/gi;
-    let match;
-    while ((match = devicePattern.exec(output)) !== null) {
-      devices.push({
-        name: match[1].trim(),
-        vram_gb: Math.round((Number(match[2]) / 1024) * 100) / 100,
-        free_vram_gb: match[3] ? Math.round((Number(match[3]) / 1024) * 100) / 100 : null,
-      });
-    }
-    let activeDevices = devices.filter(d => !isVirtualOrSoftwareGpu(d.name));
-    if (activeDevices.length === 0) {
-      activeDevices = devices;
-    }
-    cachedLlamaCudaGpu = activeDevices.sort((a, b) => b.vram_gb - a.vram_gb)[0] || null;
-  } catch (_) {
-    cachedLlamaCudaGpu = null;
-  }
-  return cachedLlamaCudaGpu;
-}
-
-let cachedLlamaVulkanGpu = null;
-let cachedLlamaVulkanGpuChecked = false;
-function detectLlamaVulkanGpu() {
-  if (cachedLlamaVulkanGpuChecked) return cachedLlamaVulkanGpu;
-  cachedLlamaVulkanGpuChecked = true;
-
-  const backendPath = osPlatform === "win32"
-    ? LLM_BACKEND_PATHS.winVulkan
-    : osPlatform === "linux"
-      ? LLM_BACKEND_PATHS.linuxVulkan
-      : "";
-  if (!backendPath || !fs.existsSync(backendPath)) return null;
-
-  try {
-    const result = spawnSync(backendPath, ["--list-devices"], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 10000,
-      maxBuffer: 1024 * 1024,
-    });
-    const output = `${result.stdout || ""}\n${result.stderr || ""}`;
-    const devices = [];
-    const devicePattern = /Vulkan\d+\s*:\s*(.+?)\s+\(([\d.]+)\s+MiB(?:,\s*([\d.]+)\s+MiB free)?\)/gi;
-    let match;
-    while ((match = devicePattern.exec(output)) !== null) {
-      devices.push({
-        name: match[1].trim(),
-        vram_gb: Math.round((Number(match[2]) / 1024) * 100) / 100,
-        free_vram_gb: match[3] ? Math.round((Number(match[3]) / 1024) * 100) / 100 : null,
-      });
-    }
-    let activeDevices = devices.filter(d => !isVirtualOrSoftwareGpu(d.name));
-    if (activeDevices.length === 0) {
-      activeDevices = devices;
-    }
-    cachedLlamaVulkanGpu = activeDevices.sort((a, b) => b.vram_gb - a.vram_gb)[0] || null;
-  } catch (_) {
-    cachedLlamaVulkanGpu = null;
-  }
-  return cachedLlamaVulkanGpu;
-}
-
-let cachedLlamaSyclGpu = null;
-let cachedLlamaSyclGpuChecked = false;
-function detectLlamaSyclGpu() {
-  if (cachedLlamaSyclGpuChecked) return cachedLlamaSyclGpu;
-  cachedLlamaSyclGpuChecked = true;
-
-  const backendPath = osPlatform === "win32"
-    ? LLM_BACKEND_PATHS.winSycl
-    : osPlatform === "linux"
-      ? LLM_BACKEND_PATHS.linuxSycl
-      : "";
-  if (!backendPath || !fs.existsSync(backendPath)) return null;
-
-  try {
-    const result = spawnSync(backendPath, ["--list-devices"], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 10000,
-      maxBuffer: 1024 * 1024,
-    });
-    const output = `${result.stdout || ""}\n${result.stderr || ""}`;
-    const devices = [];
-    const devicePattern = /SYCL\d+\s*:\s*(.+?)\s+\(([\d.]+)\s+MiB(?:,\s*([\d.]+)\s+MiB free)?\)/gi;
-    let match;
-    while ((match = devicePattern.exec(output)) !== null) {
-      devices.push({
-        name: match[1].trim(),
-        vram_gb: Math.round((Number(match[2]) / 1024) * 100) / 100,
-        free_vram_gb: match[3] ? Math.round((Number(match[3]) / 1024) * 100) / 100 : null,
-      });
-    }
-    cachedLlamaSyclGpu = devices.sort((a, b) => b.vram_gb - a.vram_gb)[0] || null;
-  } catch (_) {
-    cachedLlamaSyclGpu = null;
-  }
-  return cachedLlamaSyclGpu;
-}
-
 function getGpuInfo() {
+  if (nvidiaSample.devices.length) return gpuTelemetry(nvidiaSample.devices);
+  const backend = telemetryBackend();
+  if (backend) {
+    const devices = llamaSample?.path === backend.path ? llamaSample.devices : backend.devices;
+    const visible = llamaDevices(devices, backend.key);
+    const dedicated = visible.filter(d => !sharedGpu(d));
+    if (visible.length) return gpuTelemetry(dedicated.length ? dedicated : visible);
+  }
+  const fallback = getPlatformGpu();
+  return gpuTelemetry(fallback.devices || [], fallback);
+}
+
+function getPlatformGpu() {
   if (cachedGpuInfo) return cachedGpuInfo;
-
-  if (osPlatform === "win32" || osPlatform === "linux") {
-    const llamaCudaGpu = detectLlamaCudaGpu();
-    if (llamaCudaGpu) {
-      cachedGpuInfo = llamaCudaGpu;
-      return cachedGpuInfo;
-    }
-
-    const llamaVulkanGpu = detectLlamaVulkanGpu();
-    if (llamaVulkanGpu) {
-      cachedGpuInfo = llamaVulkanGpu;
-      return cachedGpuInfo;
-    }
-
+  if (osPlatform === "win32") {
     try {
       const stdout = execSync(
         'powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | ForEach-Object { [PSCustomObject]@{ Name = $_.Name; VRAM = [math]::Round($_.AdapterRAM / 1GB, 2) } } | ConvertTo-Json"',
@@ -818,6 +702,13 @@ function getGpuInfo() {
           let activeGpus = gpus.filter(gpu => !isVirtualOrSoftwareGpu(gpu.Name));
           if (activeGpus.length === 0) {
             activeGpus = gpus;
+          }
+          // Win32_VideoController.AdapterRAM is only 32 bits. Without a
+          // driver or llama.cpp reading it cannot size modern NVIDIA cards.
+          const nvidia = activeGpus.filter(g => /nvidia|geforce/i.test(g.Name));
+          if (nvidia.length) {
+            cachedGpuInfo = { devices: nvidia.map((g, index) => ({ type: "NVIDIA", name: g.Name, index })) };
+            return cachedGpuInfo;
           }
           let selectedGpu = activeGpus.find(gpu => {
             const name = String(gpu.Name || "").toLowerCase();
@@ -924,6 +815,25 @@ function getGpuInfo() {
   }
 
   if (osPlatform === "linux") {
+    // The NVIDIA driver can expose names and UUIDs even without the CLI.
+    const proc = "/proc/driver/nvidia/gpus";
+    if (fs.existsSync(proc)) {
+      try {
+        const devices = [];
+        for (const dir of fs.readdirSync(proc).sort()) {
+          try {
+            const info = fs.readFileSync(path.join(proc, dir, "information"), "utf8");
+            const name = info.match(/^Model:\s*(.+)$/m)?.[1]?.trim();
+            const uuid = info.match(/^GPU UUID:\s*(GPU-\S+)/m)?.[1];
+            if (name) devices.push({ type: "NVIDIA", name, uuid, index: devices.length });
+          } catch (_) {}
+        }
+        if (devices.length) {
+          cachedGpuInfo = { devices };
+          return cachedGpuInfo;
+        }
+      } catch (_) {}
+    }
     // AMD cards: Scan /sys/class/drm/card*/device/vendor and mem_info_vram_total
     try {
       if (fs.existsSync("/sys/class/drm")) {
@@ -949,58 +859,8 @@ function getGpuInfo() {
       }
     } catch (_) {}
 
-    // NVIDIA cards: read /proc/driver/nvidia/gpus/*/information or run nvidia-smi
-    try {
-      if (fs.existsSync("/proc/driver/nvidia/gpus")) {
-        const gpuDirs = fs.readdirSync("/proc/driver/nvidia/gpus");
-        for (const gpuDir of gpuDirs) {
-          const infoPath = `/proc/driver/nvidia/gpus/${gpuDir}/information`;
-          if (fs.existsSync(infoPath)) {
-            const info = fs.readFileSync(infoPath, "utf8");
-            const modelMatch = info.match(/Model:\s+(.*)/);
-            if (modelMatch) {
-              const modelName = modelMatch[1].trim();
-              let vram_gb = 0;
-              try {
-                const smiOut = execSync("nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits", {
-                  encoding: "utf8",
-                  stdio: ["ignore", "pipe", "ignore"]
-                }).trim();
-                const parsedVal = parseFloat(smiOut);
-                if (!isNaN(parsedVal)) {
-                  vram_gb = Math.round((parsedVal / 1024) * 100) / 100;
-                }
-              } catch (_) {}
-              cachedGpuInfo = {
-                name: modelName,
-                vram_gb: vram_gb || 8.0
-              };
-              return cachedGpuInfo;
-            }
-          }
-        }
-      }
-    } catch (_) {}
-
-    try {
-      const smiOut = execSync("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits", {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"]
-      }).trim();
-      if (smiOut) {
-        const lines = smiOut.split("\n");
-        if (lines[0]) {
-          const [name, totalMb] = lines[0].split(",").map(p => p.trim());
-          const parsedVal = parseFloat(totalMb);
-          cachedGpuInfo = {
-            name: name || "NVIDIA GPU",
-            vram_gb: !isNaN(parsedVal) ? Math.round((parsedVal / 1024) * 100) / 100 : 8.0
-          };
-          return cachedGpuInfo;
-        }
-      }
-    } catch (_) {}
-
+    // No usable NVIDIA measurement. sysfs identifies the adapter, but
+    // guessing a default VRAM size here would invent capacity.
     const linuxGpu = detectLinuxGpuFromSysfs();
     if (linuxGpu) {
       cachedGpuInfo = {
@@ -1118,37 +978,6 @@ function detectNpu() {
   return cachedNpuInfo;
 }
 
-// ── GPU Layer Auto-Tuning ─────────────────────────────────────────────────────
-// Calculate optimal GPU layer count from free VRAM to prevent OOM
-function chooseAutoLayers(modelFilename, freeVramBytes, cacheTypeK = "q8_0", cacheTypeV = "q8_0") {
-  const modelSizeGb = getGgufModelSizeGb(modelFilename);
-  let layerCount = 32;
-  
-  // Estimate layer count from model size (rough heuristic based on common architectures)
-  if (modelSizeGb < 2) layerCount = 24;      // Small models (1-2B)
-  else if (modelSizeGb < 4) layerCount = 32;   // Medium (3-4B)
-  else if (modelSizeGb < 8) layerCount = 40;   // Large (7-8B)
-  else if (modelSizeGb < 20) layerCount = 80;    // Very large (13-20B)
-  else if (modelSizeGb < 40) layerCount = 100;   // Huge (30-40B)
-  else layerCount = 120;                        // Massive (70B+)
-  
-  // Calculate approximate layer size
-  const layerSizeGb = modelSizeGb / layerCount;
-  
-  // Account for KV cache memory with quantization
-  // q8_0 = 0.5x, q4_0 = 0.25x of f16
-  const kvCacheMultiplier = (cacheTypeK === "q4_0" || cacheTypeV === "q4_0") ? 0.25 :
-                            (cacheTypeK === "q8_0" || cacheTypeV === "q8_0") ? 0.5 : 1.0;
-  
-  // Leave 15% VRAM headroom for KV cache + overhead + OS
-  const usableVram = freeVramBytes * 0.85;
-  const maxLayers = Math.floor(usableVram / (layerSizeGb * 1024 * 1024 * 1024));
-  
-  // Cap at total layers, return -1 if fits fully
-  if (maxLayers >= layerCount) return -1;  // All layers fit
-  return Math.max(0, maxLayers);
-}
-
 function getGgufModelSizeGb(modelFilename) {
   try {
     return inspectGguf(LLM_MODELS, modelFilename).sizeBytes / (1024 ** 3) || 4;
@@ -1156,11 +985,10 @@ function getGgufModelSizeGb(modelFilename) {
   return 4;
 }
 
-function getStableSyclGpuLayers(modelFilename, requestedLayers) {
+function getStableSyclGpuLayers(modelFilename, requestedLayers, syclGpu) {
   if (process.env.LOCALAI_LLM_ALLOW_FULL_SYCL === "1") return requestedLayers;
   if (requestedLayers !== -1) return requestedLayers;
 
-  const syclGpu = detectLlamaSyclGpu();
   const vramGb = syclGpu?.free_vram_gb || syclGpu?.vram_gb || 0;
   const modelSizeGb = getGgufModelSizeGb(modelFilename);
   if (vramGb > 0 && vramGb <= 8.5 && modelSizeGb >= 2.5) {
@@ -1172,150 +1000,59 @@ function getStableSyclGpuLayers(modelFilename, requestedLayers) {
   return requestedLayers;
 }
 
-let nvidiaSmiCmd = "nvidia-smi";
-let hasNvidiaSmi = null;
-
-if (osPlatform === "win32") {
-  const commonPath = "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe";
-  if (fs.existsSync(commonPath)) {
-    nvidiaSmiCmd = `"${commonPath}"`;
-  }
-}
-
-let isPollingVram = false;
-let lastVramPollTime = 0;
-
+let pollingNvidia = false;
 function pollNvidiaVram(force = false) {
-  if (isPollingVram) return;
-  if (hasNvidiaSmi === false) return;
-
-  const now = Date.now();
-  // If not forced, skip if backend is running (driver queries conflict & cause display lag),
-  // or if it has been polled too recently
-  if (!force) {
-    if (backendProc !== null) {
-      return;
-    }
-    if (now - lastVramPollTime < 4500) {
-      return;
-    }
-  }
-
-  isPollingVram = true;
-  lastVramPollTime = now;
-  const cmd = `${nvidiaSmiCmd} --query-gpu=name,memory.used,memory.total --format=csv,noheader,nounits`;
-  exec(
-    cmd,
-    { stdio: ["ignore", "pipe", "ignore"] },
-    (error, stdout) => {
-      isPollingVram = false;
-      if (error) {
-        // Only permanently disable if we are not currently running a backend workload
-        if (backendProc === null) {
-          hasNvidiaSmi = false;
-        }
-        cachedVramInfo = null;
-        return;
-      }
-      hasNvidiaSmi = true;
-      const output = (stdout || "").trim();
-      const firstLine = output.split(/\r?\n/)[0];
-      if (!firstLine) {
-        cachedVramInfo = null;
-        return;
-      }
-
-      const [name, usedMb, totalMb] = firstLine.split(",").map(part => part.trim());
-      cachedVramInfo = {
-        sampledAt: now,
-        gpu_name: name || getGpuInfo().name,
-        vram_used_gb: Math.round((parseFloat(usedMb) / 1024) * 100) / 100,
-        vram_total_gb: Math.round((parseFloat(totalMb) / 1024) * 100) / 100,
-      };
-    }
-  );
+  if (nvidiaMissing || pollingNvidia) return;
+  const sampledAt = Date.now();
+  // Retain the display-lag guard for the image backend. Retry transient
+  // driver errors, but avoid probing idle, NVIDIA-less hosts every 5 s.
+  if (!force && (backendProc || sampledAt - nvidiaSample.sampledAt < (nvidiaSample.devices.length ? 4500 : 60000))) return;
+  pollingNvidia = true;
+  execFile(nvSmi, NVIDIA_ARGS, nvOptions, (error, stdout) => {
+    pollingNvidia = false;
+    if (error?.code === "ENOENT") nvidiaMissing = true;
+    nvidiaSample = { sampledAt, devices: parseNvidiaSmi(stdout) };
+  });
 }
 
-// Start background VRAM polling (runs every 5 seconds, only active when backend is idle)
-setInterval(() => pollNvidiaVram(false), 5000);
-pollNvidiaVram(true);
-
-function getNvidiaVram() {
-  return cachedVramInfo;
+function telemetryBackend() {
+  const available = (cachedLlmBackendProbe || getLlmBackendProbe()).available;
+  const active = optimization?.state.status === "running" ? optimization.state.backend : llmProc && llmSettings.backendKey;
+  return available.find(b => b.key === active && b.devices.length) || available.find(b => b.devices.length);
 }
 
-let cachedLlamaVramInfo = null;
-let isPollingLlamaVram = false;
-let lastLlamaVramPollTime = 0;
-
-function parseLlamaDeviceMemory(output) {
-  const devices = [];
-  const devicePattern = /(CUDA|Vulkan|SYCL)\d+\s*:\s*(.+?)\s+\(([\d.]+)\s+MiB(?:,\s*([\d.]+)\s+MiB free)?\)/gi;
-  let match;
-  while ((match = devicePattern.exec(output || "")) !== null) {
-    const totalMiB = Number(match[3]);
-    const freeMiB = match[4] ? Number(match[4]) : NaN;
-    if (!Number.isFinite(totalMiB) || totalMiB <= 0) continue;
-
-    const usedMiB = Number.isFinite(freeMiB) ? Math.max(0, totalMiB - freeMiB) : null;
-    devices.push({
-      gpu_name: match[2].trim(),
-      vram_used_gb: usedMiB === null ? null : Math.round((usedMiB / 1024) * 100) / 100,
-      vram_total_gb: Math.round((totalMiB / 1024) * 100) / 100,
-    });
-  }
-  return devices.sort((a, b) => b.vram_total_gb - a.vram_total_gb)[0] || null;
+let pollingLlama = false;
+function pollLlamaVram() {
+  if (pollingLlama || (!cachedLlmBackendProbe && nvidiaSample.devices.length)) return;
+  const backend = telemetryBackend();
+  if (!backend) return;
+  const physical = nvidiaSample.devices;
+  if (physical.length && backendGpus(backend, physical).every(d =>
+    physical.some(p => p.index === d.physicalIndex && p.freeMiB != null && p.usedMiB != null))) return;
+  const sampledAt = Date.now();
+  pollingLlama = true;
+  execFile(backend.path, ["--list-devices"], { windowsHide: true, timeout: 10000 }, (error, stdout, stderr) => {
+    pollingLlama = false;
+    const devices = parseLlamaDeviceList([stdout, stderr].join("\n")).filter(d => !isVirtualOrSoftwareGpu(d.name));
+    llamaSample = error || !devices.length ? null : { path: backend.path, sampledAt, devices };
+  });
 }
 
-function getLlamaTelemetryBackendPath() {
-  if (osPlatform === "win32") {
-    if (fs.existsSync(LLM_BACKEND_PATHS.winVulkan)) return LLM_BACKEND_PATHS.winVulkan;
-    if (fs.existsSync(LLM_BACKEND_PATHS.winSycl)) return LLM_BACKEND_PATHS.winSycl;
-    if (fs.existsSync(LLM_BACKEND_PATHS.winHip)) return LLM_BACKEND_PATHS.winHip;
-    if (fs.existsSync(LLM_BACKEND_PATHS.winCuda)) return LLM_BACKEND_PATHS.winCuda;
-  } else if (osPlatform === "linux") {
-    if (fs.existsSync(LLM_BACKEND_PATHS.linuxVulkan)) return LLM_BACKEND_PATHS.linuxVulkan;
-    if (fs.existsSync(LLM_BACKEND_PATHS.linuxSycl)) return LLM_BACKEND_PATHS.linuxSycl;
-    if (fs.existsSync(LLM_BACKEND_PATHS.linuxRocm)) return LLM_BACKEND_PATHS.linuxRocm;
-    if (fs.existsSync(LLM_BACKEND_PATHS.linuxCuda)) return LLM_BACKEND_PATHS.linuxCuda;
-  }
-  return null;
-}
+setInterval(() => {
+  pollNvidiaVram();
+  pollLlamaVram();
+}, 5000);
 
-function pollLlamaVram(force = false) {
-  if (isPollingLlamaVram) return;
-
-  const now = Date.now();
-  if (!force && now - lastLlamaVramPollTime < 4500) {
-    return;
-  }
-
-  const backendPath = getLlamaTelemetryBackendPath();
-  if (!backendPath) return;
-
-  isPollingLlamaVram = true;
-  lastLlamaVramPollTime = now;
-  execFile(
-    backendPath,
-    ["--list-devices"],
-    { windowsHide: true, timeout: 10000, maxBuffer: 1024 * 1024 },
-    (error, stdout, stderr) => {
-      isPollingLlamaVram = false;
-      if (error) {
-        cachedLlamaVramInfo = null;
-        return;
-      }
-      cachedLlamaVramInfo = parseLlamaDeviceMemory(`${stdout || ""}\n${stderr || ""}`);
-      if (cachedLlamaVramInfo) cachedLlamaVramInfo.sampledAt = now;
-    }
-  );
-}
-
-setInterval(() => pollLlamaVram(false), 5000);
-pollLlamaVram(true);
-
-function getLlamaVram() {
-  return cachedLlamaVramInfo;
+// A benchmark must never inherit a measurement from a previous trial.
+// A context preview can fall back to the selected backend's own probe.
+function currentGpus(backend, trialStart) {
+  const since = Math.max(Date.now() - 15000, trialStart ?? 0);
+  const nvidia = nvidiaSample.sampledAt >= since ? nvidiaSample.devices : [];
+  const recent = llamaSample?.path === backend?.path && llamaSample?.sampledAt >= since;
+  const devices = recent ? llamaSample.devices : backend?.devices || [];
+  const stale = !recent && (trialStart != null || (cachedLlmBackendProbeAt < since && backend === telemetryBackend()));
+  const inventory = stale ? devices.map(d => ({ ...d, freeMiB: null, usedMiB: null })) : devices;
+  return backendGpus({ ...backend, devices: inventory }, nvidia);
 }
 
 function readJsonFile(filePath, fallback) {
@@ -1382,24 +1119,6 @@ function recordLlmBenchmark(result) {
   return benchmarks.results[0];
 }
 
-function parseLlamaDeviceList(output) {
-  const devices = [];
-  const devicePattern = /(CUDA|Vulkan|SYCL|HIP|ROCm)\d*\s*:\s*(.+?)\s+\(([\d.]+)\s+MiB(?:,\s*([\d.]+)\s+MiB free)?\)/gi;
-  let match;
-  while ((match = devicePattern.exec(output || "")) !== null) {
-    const totalMiB = Number(match[3]);
-    const freeMiB = match[4] ? Number(match[4]) : NaN;
-    if (!Number.isFinite(totalMiB) || totalMiB <= 0) continue;
-    devices.push({
-      type: match[1],
-      name: match[2].trim(),
-      vram_gb: Math.round((totalMiB / 1024) * 100) / 100,
-      free_vram_gb: Number.isFinite(freeMiB) ? Math.round((freeMiB / 1024) * 100) / 100 : null,
-    });
-  }
-  return devices.sort((a, b) => b.vram_gb - a.vram_gb);
-}
-
 let cachedMacRamUsedGb = null;
 function pollMacRam() {
   if (osPlatform !== "darwin") return;
@@ -1432,11 +1151,16 @@ if (osPlatform === "darwin") {
   setInterval(pollMacRam, 5000);
 }
 
+function llmMemory(backend) {
+  return { ...deviceMemory(currentGpus(backend)), fitTarget: process.env.LLAMA_ARG_FIT_TARGET };
+}
+
 function getHardwareSpecs() {
   const cpus = os.cpus();
   const gpu = getGpuInfo();
   const ramTotalGb = roundGb(os.totalmem());
-  const gpuVramGb = gpu.vram_gb || 0;
+  const llm = llmMemory(getLlmBackend());
+  const gpuVramGb = roundGb(gpuBudgets(llm).reduce((total, d) => total + d.usableBytes, 0));
   const physicalCores = getPhysicalCores();
   const logicalCores = cpus.length;
   const npuInfo = detectNpu();
@@ -1461,13 +1185,13 @@ function getHardwareSpecs() {
   } else {
     if (gpuVramGb >= 12) {
       tier = "high";
-      tierReason = `Discrete GPU with ${gpuVramGb} GB VRAM.`;
+      tierReason = `${gpuVramGb} GB of estimated usable VRAM.`;
     } else if (gpuVramGb >= 6) {
       tier = "mid";
-      tierReason = `GPU with ${gpuVramGb} GB VRAM.`;
+      tierReason = `${gpuVramGb} GB of estimated usable VRAM.`;
     } else {
       tier = "low";
-      tierReason = `GPU with ${gpuVramGb} GB VRAM and ${ramTotalGb} GB RAM.`;
+      tierReason = `${gpuVramGb} GB of estimated usable VRAM and ${ramTotalGb} GB RAM.`;
     }
   }
 
@@ -1584,8 +1308,9 @@ function getHardwareSpecs() {
     cpu_cores_physical: physicalCores,
     cpu_cores_logical: logicalCores,
     ram_total_gb: ramTotalGb,
-    gpu_name: gpu.name,
-    gpu_vram_gb: gpuVramGb,
+    ...gpu,
+    gpu_vram_gb: gpu.vram_total_gb,
+    llm_usable_vram_gb: gpuVramGb,
     npu: npuInfo,
     tier,
     recommended_models,
@@ -1594,8 +1319,6 @@ function getHardwareSpecs() {
 }
 
 function getTelemetry() {
-  const vram = getNvidiaVram();
-  const llamaVram = vram || getLlamaVram();
   let ram_used_gb = roundGb(os.totalmem() - os.freemem());
   if (osPlatform === "darwin" && cachedMacRamUsedGb !== null) {
     ram_used_gb = cachedMacRamUsedGb;
@@ -1605,9 +1328,7 @@ function getTelemetry() {
     cpu_usage: getCpuUsagePercent(),
     ram_used_gb,
     ram_total_gb: roundGb(os.totalmem()),
-    gpu_name: llamaVram?.gpu_name || gpu.name,
-    vram_used_gb: Number.isFinite(llamaVram?.vram_used_gb) ? llamaVram.vram_used_gb : 0,
-    vram_total_gb: llamaVram?.vram_total_gb || gpu.vram_gb || 0,
+    ...gpu,
   };
 }
 
@@ -1942,14 +1663,14 @@ function probeLlmBackend(backend) {
       maxBuffer: 1024 * 1024,
     });
     const output = `${result.stdout || ""}\n${result.stderr || ""}`;
-    const devices = parseLlamaDeviceList(output);
+    const devices = parseLlamaDeviceList(output).filter(d => !isVirtualOrSoftwareGpu(d.name));
     const detected = backend.key === "cpu" || backend.key === "metal" || backend.key === "system" || devices.length > 0;
     return {
       ...backend,
       installed: true,
       detected,
       devices,
-      device: devices[0] || null,
+      device: devices.reduce((best, d) => !best || d.totalMiB > best.totalMiB ? d : best, null),
       error: !detected ? describeLlmProbeFailure(result, output) : "",
     };
   } catch (err) {
@@ -3152,18 +2873,11 @@ function cleanupSelected(ids = []) {
 }
 
 function hasNvidiaGpu() {
-  const info = getGpuInfo().name.toLowerCase();
-  if (info.includes("nvidia")) return true;
-  try {
-    execSync("nvidia-smi", { stdio: "ignore" });
-    return true;
-  } catch (_) {
-    return false;
-  }
+  return nvidiaSample.devices.length > 0 || /nvidia|geforce/i.test(getGpuInfo().gpu_name);
 }
 
 function hasAmdGpu() {
-  const info = getGpuInfo().name.toLowerCase();
+  const info = getGpuInfo().gpu_name.toLowerCase();
   return info.includes("amd") || info.includes("advanced micro devices") || info.includes("radeon");
 }
 
@@ -3190,7 +2904,7 @@ function getVulkanUnavailableReason() {
     return backendValidationErrors[vulkanPath];
   }
   if (osPlatform === "linux" && isRunningInWSL()) {
-    const gpuName = getGpuInfo().name;
+    const gpuName = getGpuInfo().gpu_name;
     const lowerGpu = gpuName.toLowerCase();
     if (lowerGpu.includes("intel") || lowerGpu.includes("arc")) {
       return `Vulkan GPU is not available in WSL2 for Intel ${gpuName}. WSL2's GPU paravirtualization only exposes a DirectX interface — Intel Arc Vulkan requires running natively on Windows.`;
@@ -3371,8 +3085,9 @@ function getBackendOptions() {
   } else if (metalAvailable) {
     defaultBackend = "metal";
   } else if (cudaAvailable) {
-    const gpuName = String(getGpuInfo().name).toLowerCase();
-    const isGtxCard = gpuName.includes("gtx");
+    const gpu = getGpuInfo();
+    const cuda0 = gpu.gpus.find(d => d.cuda_index === 0);
+    const isGtxCard = /gtx/i.test(cuda0?.name || gpu.gpu_name);
     if (isGtxCard && vulkanAvailable) {
       defaultBackend = "vulkan"; // Default to Vulkan for GTX cards because of lack of Tensor Cores
     } else {
@@ -3389,6 +3104,7 @@ function getBackendOptions() {
     unavailable,
     cudaAvailable,
     vulkanAvailable,
+    vulkanDeviceIndex: vulkanAvailable ? Number(getPreferredVulkanBackendName().slice(6)) : null,
     rocmAvailable,
     metalAvailable,
     openvinoNpuAvailable,
@@ -3774,36 +3490,23 @@ function classifyHuggingFaceModel(model, filename) {
   };
 }
 
-function getTextModelFit(sizeBytes, specs = getHardwareSpecs()) {
+function getTextModelFit(sizeBytes) {
   if (!sizeBytes) {
     return { recommended: false, mode: "unknown", label: "", reason: "File size is unavailable, so compatibility cannot be estimated." };
   }
 
-  const ramBytes = Math.max(0, Number(specs.ram_total_gb) || 0) * (1024 ** 3);
-  const vramBytes = Math.max(0, Number(specs.gpu_vram_gb) || 0) * (1024 ** 3);
-  const isAppleSilicon = osPlatform === "darwin" && /apple/i.test(String(specs.cpu_name || ""));
-  const systemReserve = Math.max(4 * (1024 ** 3), ramBytes * 0.3);
-  const usableRam = Math.max(0, ramBytes - systemReserve);
-  const runtimeNeed = (sizeBytes * 1.25) + (1.5 * (1024 ** 3));
-  const fastGpuFit = vramBytes >= runtimeNeed;
-  const cpuOrOffloadFit = usableRam >= runtimeNeed;
-  const unifiedMemoryFit = isAppleSilicon && usableRam >= runtimeNeed;
-  const hybridFit = !fastGpuFit && vramBytes > 0 && cpuOrOffloadFit;
-  const recommended = fastGpuFit || cpuOrOffloadFit || unifiedMemoryFit;
-
-  if (recommended) {
-    const mode = fastGpuFit
-      ? "GPU memory"
-      : isAppleSilicon
-        ? "unified memory"
-        : hybridFit
-          ? "combined GPU and system memory"
-          : "system RAM";
+  const { mode, usableRam, runtimeNeed, vramBytes } = modelFit(sizeBytes, os.totalmem(), llmMemory(getLlmBackend()));
+  if (mode === "multi-gpu") {
     return {
-      recommended: true,
-      mode: fastGpuFit ? "gpu" : isAppleSilicon ? "unified" : hybridFit ? "hybrid" : "ram",
-      label: fastGpuFit ? "GPU Fit" : isAppleSilicon ? "Fits Unified Memory" : hybridFit ? "GPU + RAM Fit" : "Fits in RAM",
-      reason: `${formatBytes(sizeBytes)} weights fit the estimated ${mode} budget with runtime headroom.`,
+      recommended: true, mode, label: "Multi-GPU estimate",
+      reason: "The combined VRAM budget is sufficient, but individual layers must fit on separate GPUs.",
+    };
+  }
+  if (mode !== "too-large") {
+    const labels = { gpu: "GPU Fit", hybrid: "GPU + RAM Fit", ram: "Fits in RAM", unified: "Fits Unified Memory" };
+    return {
+      recommended: true, mode, label: labels[mode],
+      reason: `${formatBytes(sizeBytes)} weights fit the estimated memory budget with runtime headroom.`,
     };
   }
 
@@ -3845,9 +3548,9 @@ async function addHuggingFaceFileSize(model) {
 
 async function searchHuggingFaceModels(query, filters) {
   const specs = getHardwareSpecs();
-  const tier = specs.gpu_vram_gb >= 10 || specs.ram_total_gb >= 32
+  const tier = specs.llm_usable_vram_gb >= 10 || specs.ram_total_gb >= 32
     ? "high"
-    : specs.gpu_vram_gb >= 5 || specs.ram_total_gb >= 16 ? "mid" : "low";
+    : specs.llm_usable_vram_gb >= 5 || specs.ram_total_gb >= 16 ? "mid" : "low";
   const defaultSearch = tier === "low" ? "1B instruct" : tier === "mid" ? "7B instruct" : "8B instruct";
   let searchTerms = "";
   if (query.trim()) {
@@ -4171,18 +3874,11 @@ function contextMemory(backend, filename) {
   // weights twice. Use the pre-load snapshot until that model is unloaded.
   const active = llmReady && llmSettings.model === filename ? llmSettings.contextPlan : null;
   const freeRamBytes = active?.freeRamBytes ?? os.freemem();
-  const device = backend.device;
-  const sharedMemory = osPlatform === "darwin" || /Intel.*(?:UHD|Iris|HD Graphics)|Radeon.*(?:\d{3}M|Vega \d+ Graphics)/i.test(device?.name || "");
-  if (sharedMemory || backend.key === "cpu") return { freeRamBytes, freeVramBytes: null, sharedMemory };
   if (active && llmSettings.backendKey === backend.key) {
-    return { freeRamBytes, freeVramBytes: active.freeVramBytes };
+    const { sharedMemory, freeVramBytes, gpuMemory } = active;
+    return { freeRamBytes, sharedMemory, freeVramBytes, gpuMemory, fitTarget: process.env.LLAMA_ARG_FIT_TARGET };
   }
-  const sample = [getNvidiaVram(), getLlamaVram()].find(gpu =>
-    gpu && Date.now() - gpu.sampledAt < 15000 && gpu.vram_total_gb > 0 && Number.isFinite(gpu.vram_used_gb) &&
-    (gpu.gpu_name === device?.name || (!device && backend.key === "cuda")));
-  const free = sample ? sample.vram_total_gb - sample.vram_used_gb : device?.free_vram_gb;
-  const freeVramBytes = Number.isFinite(free) ? Math.max(0, Math.floor(free * 1024 ** 3)) : null;
-  return { freeRamBytes, freeVramBytes };
+  return { freeRamBytes, ...llmMemory(backend) };
 }
 
 function isVisionModelFilename(filename = "") {
@@ -4358,7 +4054,7 @@ function buildLlmLaunch(settings, backend, model, port) {
   const cpu = backend.key === "cpu" || backend.mode === "CPU";
   const isSyclBackend = backend.key === "sycl";
   const requestedGpuLayers = cpu ? 0 : Number(loadProfile.gpuLayers ?? settings.gpuLayers);
-  const gpuLayers = isSyclBackend ? getStableSyclGpuLayers(filename, requestedGpuLayers) : requestedGpuLayers;
+  const gpuLayers = isSyclBackend ? getStableSyclGpuLayers(filename, requestedGpuLayers, backend.device) : requestedGpuLayers;
   const batchSize = Math.max(64, Math.min(isSyclBackend ? 256 : 2048, Number(loadProfile.batchSize ?? settings.batchSize) || 512));
   const effective = {
     ...settings,
@@ -6119,24 +5815,23 @@ async function measureLlmTrial(plan, backend, model, state, signal) {
   const started = Date.now();
   const sampleMemory = () => {
     const ramMiB = Math.round((os.totalmem() - os.freemem()) / 2 ** 20);
-    const gpu = backend.key === "cpu" ? null : getNvidiaVram() || getLlamaVram();
-    // Ignore samples left in the telemetry cache by a previous configuration.
-    const vramMiB = gpu?.sampledAt >= started && gpu.vram_used_gb > 0 ? Math.round(gpu.vram_used_gb * 1024) : null;
+    const { vramMiB, lowMemory } = sampleGpuMemory(currentGpus(backend, started));
     state.memory = { ramMiB, vramMiB };
     result.peakRamMiB = Math.max(result.peakRamMiB, ramMiB);
-    if (vramMiB) result.peakVramMiB = Math.max(result.peakVramMiB || 0, vramMiB);
-    if (state.ramMiB - ramMiB < 256 || (vramMiB && gpu.vram_total_gb * 1024 - vramMiB < 256)) {
+    if (vramMiB != null) result.peakVramMiB = Math.max(result.peakVramMiB || 0, vramMiB);
+    if (state.ramMiB - ramMiB < 256 || lowMemory) {
       result.lowMemory = true;
     }
   };
+  const cuda = currentGpus(backend).some(d => d.type.toLowerCase() === "cuda");
   const poll = setInterval(() => {
-    if (backend.key === "cuda") pollNvidiaVram(true);
+    if (cuda) pollNvidiaVram(true);
     sampleMemory();
   }, 1500);
   try {
     await startLlmWithBackend(plan.effective, backend, model, { plan, signal, placement });
     result.loadMs = Date.now() - started;
-    if (backend.key === "cuda") pollNvidiaVram(true);
+    if (cuda) pollNvidiaVram(true);
     const url = `http://127.0.0.1:${PORT_LLM}`;
     const props = await requestJson(url + "/props", null, 10000, signal);
     const actualContext = props.default_generation_settings?.n_ctx;
@@ -6178,8 +5873,9 @@ function beginOptimization(body) {
     fit: supports("--fit") && supports("--fit-target"),
     lazy: model.architecture === "qwen4exp" && supports("--load-mode") && supports("--lazy-mode"),
   };
-  if (model.architecture === "qwen4exp" && !base.engramOnDemand && model.sizeBytes > os.totalmem()) {
-    throw invalid("This Qwen4 model is larger than system RAM. Enable memory mapping and on-demand Engram reads before optimizing.");
+  if (model.architecture === "qwen4exp" && !base.engramOnDemand && model.sizeBytes > os.totalmem()
+      && !base.contextPlan.cacheBudgetBytes) {
+    throw invalid("There is too little memory for this Qwen4 model. Enable memory mapping and on-demand Engram reads before optimizing.");
   }
   const controller = new AbortController();
   const { signal } = controller;
@@ -6188,7 +5884,7 @@ function beginOptimization(body) {
     startedAt: new Date().toISOString(), phase: "Preparing", results: [], finished: 0, total: 8,
     backend: backend.key, contextSize: base.contextSize, cores: hardware.cores,
     ramMiB: Math.round(os.totalmem() / 2 ** 20), wasLoaded: previous.ready,
-    gpu: backend.key !== "cpu" ? getGpuInfo().name : null,
+    gpu: gpuName(currentGpus(backend)) || null,
   };
   optimization = { state, controller, previous };
   const run = async () => {
@@ -7173,9 +6869,8 @@ let cachedLlmfitResults = new Map();
 
 function getHardwareHash() {
   const cpus = os.cpus();
-  const gpu = getGpuInfo();
-  const ram = os.totalmem();
-  return `${cpus.length}-${cpus[0]?.model || 'unknown'}-${gpu.name}-${ram}`;
+  const devices = currentGpus(getLlmBackend()).map(d => [d.uuid || d.name, d.totalMiB]);
+  return JSON.stringify([cpus.length, cpus[0]?.model, devices, os.totalmem()]);
 }
 
 async function getLlmfitRecommendations(useCase = "chat", limit = 10) {

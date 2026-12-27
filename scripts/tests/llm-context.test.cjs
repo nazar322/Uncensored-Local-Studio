@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { planContext, nextLowerContext, recordActualContext } = require("../server/llm-context.cjs");
 const { resolveSettings } = require("../server/llm-launch.cjs");
+const { parseNvidiaSmi, parseLlamaDeviceList, backendGpus, deviceMemory } = require("../server/gpu.cjs");
 
 const MiB = 1024 ** 2, GiB = 1024 ** 3;
 const memory = { freeRamBytes: 10 * GiB, freeVramBytes: 7 * GiB };
@@ -42,6 +43,39 @@ test("Qwen4 charges the attention layers, pooled key index and recurrent state, 
     assert.equal(cache.kvCacheBytes, expected * MiB);
     assert.equal(cache.recurrentBytes, p.cache.recurrentBytes);
   }
+});
+
+test("Vultr 2 × A16, Qwen4-35B-A3B BF16, resident Engram, 256K F16 KV (metadata only)", () => {
+  // https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/400b911/BF16
+  // All three shards already include the 128 × 160003584 BF16 Engram table.
+  const bf16 = { ...q4, sizeBytes: 36113704416 + 35736365888 + 40960917696, engramBytes: 128 * 160003584 * 2 };
+  const settings = { contextSize: 262144, cacheTypeK: "f16", cacheTypeV: "f16", lazyMode: "off", engramOnDemand: false };
+  const physical = parseNvidiaSmi([0, 1].map(i =>
+    i + ", GPU-a16-" + i + ", NVIDIA A16, 16384, 384, 15872, 0, 45").join("\n"));
+  const devices = parseLlamaDeviceList([0, 1].map(i =>
+    "CUDA" + i + ": NVIDIA A16 (16384 MiB, 15872 MiB free)").join("\n"));
+  const gpus = backendGpus({ key: "cuda", devices }, physical, {});
+  // Assume 8 GiB of the 120 GiB host and 512 MiB of each GPU are already in use.
+  const hw = { freeRamBytes: 112 * GiB, ...deviceMemory(gpus, "linux") };
+  const p = plan(bf16, settings, hw);
+  assert.equal(p.modelBytes, 112810988000);
+  assert.equal(p.residentEngramBytes, 40960917504);
+  assert.equal(p.engramBytes, 0);
+  assert.equal(p.freeVramBytes, 31 * GiB);
+  assert.deepEqual(p.gpuMemory.map(g => g.usableBytes), [14.5 * GiB, 14.5 * GiB]);
+  assert.equal(p.tokens, 262144);
+  assert.equal(p.automaticTokens, 393216);
+  assert.equal(p.cache.keyBytes, 2560 * MiB);
+  assert.equal(p.cache.valueBytes, 2560 * MiB);
+  assert.equal(p.cache.indexerBytes, 1280 * MiB);
+  assert.equal(p.cache.kvCacheBytes, 6400 * MiB);
+  assert.equal(p.cache.recurrentBytes, 63.09375 * MiB);
+  assert.equal(p.modelBytes + p.cache.kvCacheBytes + p.cache.recurrentBytes, 119588032992);
+  assert.deepEqual(p.warnings, []);
+  assert(plan(bf16, settings, { ...hw, freeRamBytes: 80 * GiB }).warnings.length);
+  assert(plan(bf16, { ...settings, gpuLayers: 40 }, hw).warnings.length);
+  const single = plan(bf16, settings, { ...hw, ...deviceMemory(gpus.slice(0, 1), "linux") });
+  assert(single.automaticTokens < p.tokens);
 });
 
 test("Qwen3.5 uses full_attention_interval without an explicit recurrent mask", () => {

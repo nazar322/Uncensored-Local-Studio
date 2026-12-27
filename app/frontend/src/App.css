@@ -4259,8 +4259,40 @@ html[data-theme]:not([data-theme="light"]):not([data-theme="dark"]) {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 44px;
-  padding: 0 10px 0 6px;
+  min-height: 44px;
+  padding: 6px;
+  color: var(--md-sys-color-on-surface);
+}
+
+button.sidebar-device {
+  width: 100%;
+  gap: 8px;
+  border: 0;
+  border-radius: var(--md-shape-corner-medium);
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.sidebar-device:hover,
+button.sidebar-device:has(+ :popover-open) {
+  background: var(--sidebar-hover);
+}
+
+.sidebar-device-data {
+  flex: 1;
+  min-width: 0;
+}
+
+.sidebar-device-title,
+.gpu-reading-title,
+.gpu-monitor-header,
+.gpu-reading-metrics {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .sidebar-device-avatar {
@@ -4284,15 +4316,80 @@ html[data-theme]:not([data-theme="light"]):not([data-theme="dark"]) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 15px;
+  font-size: 14px;
   color: var(--md-sys-color-on-surface);
 }
 
 .sidebar-device-stats {
-  flex-shrink: 0;
-  font-size: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 7px;
+  letter-spacing: -0.02em;
+  margin-top: 3px;
+  font-size: 11px;
+  white-space: nowrap;
   color: var(--md-sys-color-outline);
   font-variant-numeric: tabular-nums;
+}
+
+.gpu-monitor {
+  position: fixed;
+  inset: auto auto 88px 12px;
+  margin: 0;
+  width: min(328px, 100vw - 24px);
+  max-height: calc(100dvh - 104px);
+  overflow: auto;
+  padding: 10px 16px 4px;
+  border-radius: var(--md-shape-corner-large);
+  border: 1px solid var(--border-color);
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: 0 8px 32px rgb(0 0 0 / 14%);
+  font-size: 14px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+
+.gpu-monitor-header { margin: 0 -6px 6px 0; }
+.gpu-monitor strong { font-weight: 600; }
+
+.gpu-reading {
+  padding: 13px 0 15px;
+  border-top: 1px solid var(--border-color);
+}
+
+.gpu-reading-title {
+  justify-content: flex-start;
+  overflow-wrap: anywhere;
+  margin-bottom: 9px;
+}
+
+.gpu-reading-title span {
+  font-size: 12px;
+  flex: none;
+  padding: 3px 7px;
+  border-radius: var(--md-shape-corner-small);
+  background: var(--md-sys-color-surface-variant);
+}
+
+.gpu-reading-metrics {
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.gpu-reading-track {
+  height: 5px;
+  border-radius: 5px;
+  margin: 7px 0 9px;
+  background: var(--md-sys-color-surface-variant);
+}
+
+.gpu-reading-track span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--md-sys-color-primary);
 }
 
 /* ---- Top bar: quiet strip with status pill and theme controls ---- */
