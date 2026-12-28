@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { ArrowUpRight, Box, Check, ChevronDown, Copy, KeyRound, Play, Plus, Square } from "lucide-react";
-import { apiServerRequest } from "../services/api";
+import { apiServerRequest, startLlm } from "../services/api";
+import ApiMonitor, { LoggingSettings } from "./ApiMonitor";
+import ModelProperties from "./ModelProperties";
 import "../styles/api-server.css";
 
 const LOCAL = "127.0.0.1";
@@ -35,7 +37,7 @@ function CopyButton({ value, label, showText = false }) {
   );
 }
 
-export default function ApiServer({ openTextModels, showConfirm }) {
+export default function ApiServer({ openTextModels, showConfirm, textSettings, telemetry }) {
   const [status, setStatus] = useState(null);
   const [draft, setDraft] = useState({});
   const [busy, setBusy] = useState("");
@@ -43,6 +45,7 @@ export default function ApiServer({ openTextModels, showConfirm }) {
   const [offline, setOffline] = useState("");
   const [name, setName] = useState("");
   const [secret, setSecret] = useState("");
+  const [editModel, setEditModel] = useState(null);
 
   useEffect(() => {
     if (busy) return;
@@ -91,6 +94,21 @@ export default function ApiServer({ openTextModels, showConfirm }) {
         setSecret(issued);
         setName("");
       }
+      return true;
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function savedModel(reload) {
+    setEditModel(null);
+    if (!reload) return;
+    setBusy("reload");
+    setError("");
+    try {
+      await startLlm(editModel.filename, textSettings);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -187,6 +205,10 @@ export default function ApiServer({ openTextModels, showConfirm }) {
               </div>
             </div>
 
+            <ApiMonitor runtime={status.runtime} telemetry={telemetry} locked={locked}
+              editing={busy === "reload"} onEdit={() => setEditModel(status.runtime)} />
+            {status.logging && <LoggingSettings settings={status.logging} liveLevel={status.runtime?.verbosity}
+              locked={locked} save={values => update("logging", values)} />}
             <h2 className="page-section-label">Endpoints</h2>
             <div className="row-list">
               <div className="row-item">
@@ -243,6 +265,8 @@ export default function ApiServer({ openTextModels, showConfirm }) {
           </>}
         </div>
       </div>
+      {editModel && <ModelProperties model={editModel} globals={textSettings}
+        onClose={() => setEditModel(null)} onSaved={savedModel} />}
     </div>
   );
 }

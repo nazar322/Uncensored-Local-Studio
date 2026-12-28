@@ -82,14 +82,13 @@ function cacheLayout({ architecture, fields: f }, { cacheTypeK, cacheTypeV }) {
   return { layers, attentionLayers, recurrentLayers, layerBytes, key, value, indexer, bytesPerToken, recurrentBytes };
 }
 
-function cacheEstimate(layout, tokens) {
+function cacheEstimate(layout, cells, slots) {
   if (!layout) return null;
-  const cells = paddedContext(tokens);
   return {
     attentionLayers: layout.attentionLayers, recurrentLayers: layout.recurrentLayers,
     keyBytes: layout.key * cells, valueBytes: layout.value * cells,
     indexerBytes: layout.indexer * cells, kvCacheBytes: layout.bytesPerToken * cells,
-    recurrentBytes: layout.recurrentBytes,
+    recurrentBytes: layout.recurrentBytes == null ? null : layout.recurrentBytes * slots,
   };
 }
 
@@ -230,21 +229,29 @@ function planContext(model, settings, hardware, extra = []) {
   // cache layout. Leave additional space for variable runtime allocations.
   const ceiling = settings.loadProfile === "safe" ? 4096 : MAX_CONTEXT_SIZE;
   const nativeLimit = Math.max(512, Math.min(nativeTokens ?? 4096, ceiling));
-  const state = layout?.recurrentBytes ?? 0;
+  const slots = settings.parallelSlots ?? 1;
+  const unified = extra.includes("--kv-unified");
+  const state = (layout?.recurrentBytes ?? 0) * slots;
   const safeBudget = memory.cacheBudgetBytes * 0.75;
   const limit = layout && layout.recurrentBytes !== null
     ? Math.floor((safeBudget - state) / layout.bytesPerToken)
     : (safeBudget >= 512 * MiB ? 4096 : 2048);
   const automaticTokens = steps.find(n => n <= nativeLimit && n <= limit) ?? 512;
   const tokens = requestedTokens || automaticTokens;
-  const cache = cacheEstimate(layout, tokens);
-  const allocatedTokens = paddedContext(tokens);
-  if (nativeTokens && tokens > nativeTokens) warnings.push("This context exceeds the model's native context length.");
+  // --ctx-size is the total budget. Dedicated slots are padded separately.
+  // Unified KV shares the entire budget, so the per-request ceiling is not reserved.
+  const slotCells = paddedContext(unified ? tokens : Math.floor(tokens / slots));
+  const allocatedTokens = slotCells * (unified ? 1 : slots);
+  // b13415 can limit what a client may use after allocating the KV cache.
+  const slotTokens = Math.min(slotCells, nativeTokens ?? slotCells);
+  const cache = cacheEstimate(layout, allocatedTokens, slots);
+  if (slots > 1 && slotTokens < 512) warnings.push("Less than 512 tokens per slot. Increase context or reduce parallel slots.");
+  if (slotCells > slotTokens) warnings.push("The requested window per slot exceeds the native limit. llama.cpp may cap it after allocating the cache.");
   if (!memory.cacheBudgetBytes || (cache && cache.kvCacheBytes + state > memory.cacheBudgetBytes)) {
     warnings.push("Estimated memory use exceeds the available budget. Loading may fail or cause paging.");
   }
   return {
-    requestedTokens, nativeTokens, automaticTokens, tokens, allocatedTokens,
+    requestedTokens, nativeTokens, automaticTokens, tokens, allocatedTokens, slots, slotTokens, unified,
     ...memory, cache, warnings,
   };
 }
@@ -256,9 +263,10 @@ function recordActualContext(settings, actual) {
   const plan = settings.contextPlan;
   settings.contextSize = actual;
   plan.actualTokens = actual;
-  const cells = paddedContext(actual);
-  if (actual !== plan.tokens && actual !== plan.allocatedTokens) {
-    plan.warnings.push(`llama.cpp selected ${actual} tokens instead of ${plan.tokens}.`);
+  const cells = actual === plan.nativeTokens && actual === plan.slotTokens
+    ? plan.allocatedTokens : paddedContext(actual) * (plan.unified ? 1 : plan.slots ?? 1);
+  if (actual !== plan.slotTokens && (plan.slots > 1 || actual !== plan.tokens)) {
+    plan.warnings.push(`llama.cpp selected ${actual} tokens per slot instead of ${plan.slotTokens}.`);
   }
   if (plan.cache && cells !== plan.allocatedTokens) {
     for (const key of ["keyBytes", "valueBytes", "indexerBytes", "kvCacheBytes"]) {

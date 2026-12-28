@@ -38,6 +38,7 @@ app/tools/*.tar.gz
 app/tools/*.tar.xz
 
 # Logs and caches
+app/logs/
 *.log
 __pycache__/
 *.pyc

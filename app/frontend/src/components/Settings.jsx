@@ -845,6 +845,10 @@ function Settings({
             <GlobalContextSize settings={pendingTextSettings} activeModel={llmStatus.ready ? llmStatus.settings?.model : null}
               onChange={value => updateTextSetting("contextSize", value)} />
           </li>}
+          <SettingRow title="Parallel slots" description="Concurrent requests share the total context. Applies to automatic profiles too, unless overridden for a model.">
+            <Slider label="Parallel slots" value={pendingTextSettings.parallelSlots ?? 1} min={1} max={16} step={1}
+              onChange={e => updateTextSetting("parallelSlots", Number(e.target.value))} />
+          </SettingRow>
         </ul>
 
         <div className="page-section-label settings-group-label">Generation</div>
@@ -861,7 +865,7 @@ function Settings({
           </SettingRow>
           <li className="row-item settings-context">
             <MaxResponseTokens settings={pendingTextSettings}
-              contextSize={llmStatus.ready && !launchChanged ? llmStatus.settings?.contextSize : contextSize}
+              contextSize={llmStatus.ready && !launchChanged ? llmStatus.settings?.contextSize : Math.floor(contextSize / (pendingTextSettings.parallelSlots || 1))}
               onChange={values => setPendingTextSettings(prev => ({ ...prev, ...values }))} />
           </li>
           <SettingRow

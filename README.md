@@ -78,6 +78,39 @@ Use the current text model in an OpenAI-compatible client while keeping the ULS 
 
 **Stop server** closes the client port and leaves your model loaded. The server follows model changes and returns HTTP 503 while no model is ready or optimization is running. ULS remembers the last successful port and starts each session with API sharing off.
 
+### Parallel requests and slow responses
+
+Open **API Server → Parallel slots → Custom → Performance** for the loaded model. Set **Parallel slots** and choose **Save & reload** when the model is idle. Reloading interrupts active requests. **Settings → Text generation → Parallel slots** sets the global preference for 1–16 concurrent requests, including models in Automatic mode. The default is 1.
+
+The context setting is a total budget. With 262,144 tokens and two dedicated slots, each request has about 131,072 tokens for input and output together. Four slots give about 65,536 each. With `--kv-unified`, concurrent requests share a common cache. Check the actual size after loading and refresh the external client's model list. More slots can reduce waiting but can also slow individual requests or increase memory use.
+
+**API Server → Model activity** samples llama.cpp about every two seconds while the page is open. **Busy slots** includes studio chats. **Queued** counts requests deferred by llama.cpp. **API in flight** counts open client requests to the shared port, including uploads and streams. A dash means a value is unavailable. GPU utilization and RAM/VRAM readings are system-wide.
+
+**API requests** keeps the latest 40 completed requests in memory until ULS exits. Expand a row to see timings, observed queue peaks, reported token counts and errors. **Headers** measures the time from request arrival to the upstream HTTP headers. **First token** measures the first streaming output, including reasoning and tool calls. A single JSON response has no observable first-token time. Timing and usage fields depend on what the backend reports.
+
+| Observation during a slowdown | What to check |
+| --- | --- |
+| All slots busy and Queued above zero | Other requests are waiting. Compare one and two slots with the same workload. |
+| Processed increases while Generated stays at zero | The model is still reading input. Compare a shorter prompt and check cache hits. |
+| Generated increases while the client waits for headers | A non-streaming request may be waiting for a full reply. Check the client's streaming mode. |
+| Client disconnected before headers | Compare elapsed time with the client's timeout and check queue samples for the same interval. |
+| Little token progress with nearly full memory | Check the selected backend, GPU layers and memory pressure. Check llama-server logs for load failures or CPU fallback. |
+
+Queue samples cover the whole model. They cannot identify which individual request holds a slot. Use request IDs and timestamps to correlate the two logs. Long requests trigger periodic progress and resource summaries even with the dashboard closed.
+
+After a timeout, select **Export diagnostics** on **API Server** before restarting ULS. The JSON report includes active requests, the last 40 completed requests, current model settings and up to 120 samples of slot progress, queue depth and memory use. ULS takes the first sample after about three seconds of activity and subsequent samples about every 15 seconds. It keeps them in memory and creates a download only on request. The report excludes API keys, addresses, prompts and replies.
+
+### Server logs
+
+In **API Server → Logging**, choose **Console** (default), **File**, or **Console + file** independently for API requests and llama-server. Select **Save logging**. Destinations change immediately. Reload the model to apply a new llama.cpp level. **Info** is the default. **Trace** and **Debug** can include private data in native output, so use them briefly.
+
+| Source | Console prefix | Optional file on the ULS host |
+| --- | --- | --- |
+| API server | `[api-server]` | `app/logs/api-server.log` |
+| llama-server | `[llm]`, `[llm-err]` | `app/logs/llama-server.log` |
+
+Console mode creates no log files. ULS batches file writes asynchronously and rotates each file at 10 MiB, keeping the prior file with a `.1` suffix. On a write failure, ULS switches the affected source to the console and shows a warning. Save again to retry. Only logging preferences go into `app/config/server-logging.json`. API request records omit keys, headers, query strings, prompts and replies.
+
 ### Model metadata
 
 `GET /v1/models` keeps llama.cpp's model metadata and publishes the same token limits under several field names in each `data[]` entry. Clients can read the fields they support from the same URL.

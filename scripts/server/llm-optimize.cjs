@@ -39,7 +39,10 @@ function readOffload(line, placement) {
     placement.fullLayers = Object.values(placement.byDevice).reduce((sum, n) => sum + n, 0);
   }
   const offload = line.match(/offloaded (\d+)\/(\d+) layers to GPU/i);
-  if (offload) placement.offloaded = Number(offload[1]);
+  if (offload) {
+    placement.offloaded = Number(offload[1]);
+    placement.totalLayers = Number(offload[2]);
+  }
 }
 
 function sampleGpuMemory(devices) {

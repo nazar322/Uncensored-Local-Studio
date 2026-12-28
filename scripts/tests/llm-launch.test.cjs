@@ -7,6 +7,19 @@ const {
 } = require("../server/llm-launch.cjs");
 const { ggufLoadOptions } = require("../server/gguf.cjs");
 
+test("parallel slots are validated and inherited in automatic and custom profiles", () => {
+  assert.equal(resolveSettings({}).parallelSlots, 1);
+  const globals = { parallelSlots: 3 };
+  assert.equal(resolveSettings(globals, { mode: "auto" }).parallelSlots, 3);
+  const custom = resolveSettings(globals, { mode: "custom", overrides: { parallelSlots: 16 } });
+  assert.equal(workingProfile({ ...custom, backendKey: "cpu" }).overrides.parallelSlots, 16);
+  for (const parallelSlots of [0, 17, 2.5, "2", true]) {
+    assert.throws(() => resolveSettings({ parallelSlots }), { code: "INVALID_LAUNCH" });
+    assert.throws(() => normalizeProfile({ mode: "custom", overrides: { parallelSlots } }), { code: "INVALID_LAUNCH" });
+  }
+  assert.throws(() => parseTuning("--parallel 2", () => true));
+});
+
 test("global, automatic and per-model settings resolve independently without leaking chat data", () => {
   const global = { contextSize: 2048, gpuLayers: 12, preferredBackend: "cpu", cacheTypeK: "q4_0", threads: 2, systemPrompt: "private" };
   const own = { mode: "custom", overrides: { threads: 5, gpuLayers: 0, flashAttn: false }, extraArgs: "--no-warmup" };
@@ -100,7 +113,7 @@ test("preview, save and start send the same launch settings without global chat 
     calls.push(JSON.parse(options.body));
     return new Response('{"ok":true}');
   });
-  const globals = { contextSize: 0, gpuLayers: -1, mmap: true, cacheTypeK: "q8_0", flashAttn: false, batchSize: 128 };
+  const globals = { contextSize: 0, parallelSlots: 2, gpuLayers: -1, mmap: true, cacheTypeK: "q8_0", flashAttn: false, batchSize: 128 };
   const options = { ...globals, systemPrompt: "private", temperature: 0.8 };
   const profile = { mode: "global" };
   await api.previewLlm("m.gguf", options, profile);

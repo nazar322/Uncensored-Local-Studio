@@ -174,10 +174,10 @@ async function mockStudio(t) {
   const base = "http://127.0.0.1:" + studio.address().port;
   const send = global.fetch;
   t.mock.method(global, "fetch", (url, options) => send(new URL(url, base), options));
-  state.load = async context => {
+  state.load = async (context, parallelSlots) => {
     state.context = context;
     const { startLlm } = await frontend;
-    const { settings } = await startLlm(model, { contextSize: 8192 });
+    const { settings } = await startLlm(model, { contextSize: 8192, parallelSlots });
     assert.equal(settings.contextSize, context);
     assert(state.args.includes("--no-context-shift"));
     for (const flag of ["--n-predict", "--reasoning-budget"]) {
@@ -186,6 +186,22 @@ async function mockStudio(t) {
   };
   return state;
 }
+
+test("ULS applies saved verbosity on reload and uses the actual context per slot", { timeout: 15000 }, async t => {
+  const state = await mockStudio(t);
+  const { apiServerRequest, previewLlm } = await frontend;
+  assert.equal((await apiServerRequest()).logging.verbosity, 3);
+  await apiServerRequest("logging", { api: "console", llama: "console", verbosity: 2 });
+  const { effective } = await previewLlm(model, { parallelSlots: 2, contextSize: 8192 }, { mode: "global" });
+  assert.match(effective.launchCommand, /-lv 2 .*--parallel 2 .*--ctx-size 8192/);
+  await state.load(4096, 2);
+  assert.equal(state.args[state.args.indexOf("--parallel") + 1], "2");
+  assert.equal(state.args[state.args.indexOf("-lv") + 1], "2");
+  const status = await apiServerRequest();
+  assert.equal(status.runtime.slots, 2);
+  assert.equal(status.runtime.context, 4096);
+  assert.equal(status.runtime.verbosity, 2);
+});
 
 test("real studio routes respect slot size, preserve long Unicode history and cancel both response modes", { timeout: 30000 }, async t => {
   const state = await mockStudio(t);

@@ -7,6 +7,7 @@ const path = require("node:path");
 const { json } = require("node:stream/consumers");
 const test = require("node:test");
 const { createApiServer, MANAGEMENT } = require("../server/api-server.cjs");
+const { createRuntimeLog } = require("../server/runtime-log.cjs");
 
 const host = "127.0.0.1";
 
@@ -36,11 +37,15 @@ async function setup(t, handler, studioHost = host) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uls-api-"));
   const file = path.join(dir, "api-server.json");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "config"));
+  const lines = [];
+  t.mock.method(console, "log", line => lines.push(line));
+  t.mock.method(console, "error", line => lines.push(line));
   const backend = await listen(t, handler);
   const state = { port: backend.address().port, model: "local.gguf", chats: 0 };
   function create() {
     return createApiServer({
-      file, studioHost, getBackend: () => state, reservedPorts: () => [10086], maxBodyBytes: 1024,
+      file, studioHost, logging: createRuntimeLog(dir), getBackend: () => state, reservedPorts: () => [10086], maxBodyBytes: 1024,
       trackChat(res) {
         state.chats++;
         res.once("close", () => state.chats--);
@@ -65,7 +70,7 @@ async function setup(t, handler, studioHost = host) {
   await new Promise(resolve => probe.close(resolve));
   const base = `http://${host}:${port}`;
   return {
-    state, file, url, manage, port, base, studio,
+    state, file, url, manage, port, base, studio, lines,
     start: () => manage("start", { port, host }),
     restartStudio() { api.stop(); api = create(); },
   };
@@ -383,4 +388,189 @@ test("stopping the API during a reply disconnects the upstream stream", { timeou
   await manage("stop", {});
   await Promise.all([closed, aborted]);
   assert.equal(state.chats, 0);
+});
+
+test("authenticated management reports real queue metrics and only safe slot counters", async t => {
+  let reads = 0;
+  const { url, start, manage, base, restartStudio } = await setup(t, (req, res) => {
+    reads++;
+    if (req.url === "/metrics") res.end("# HELP ...\nllamacpp:requests_processing 1\nllamacpp:requests_deferred 3\nllamacpp:prompt_tokens_seconds 4.51e2\nllamacpp:predicted_tokens_seconds 0\n");
+    else if (req.url === "/slots") res.end(JSON.stringify([{
+      id: 0, is_processing: true, n_ctx: 4096, id_task: 5, n_prompt_tokens_processed: 122,
+      n_prompt_tokens_cache: 4, next_token: [{ n_decoded: 18 }], params: { prompt: "secret text" },
+    }]));
+    else res.end("{}");
+  });
+  assert.equal((await fetch(url + "monitor")).status, 403);
+  assert.equal((await fetch(url + "report")).status, 403);
+  assert.equal(reads, 0);
+  const [a, b] = await Promise.all([manage("monitor"), manage("monitor")]);
+  assert.equal(reads, 2);
+  assert.deepEqual(a.queue, b.queue);
+  assert.equal(a.queue.queued, 3);
+  assert.equal(a.queue.processing, 1);
+  assert.equal(a.queue.promptRate, 451);
+  assert.equal(a.queue.outputRate, 0);
+  assert.deepEqual(a.queue.slots, [{ id: 0, busy: true, context: 4096, task: 5, processed: 122, cached: 4, decoded: 18 }]);
+  assert.equal((await manage("status")).logging.api, "console");
+  await manage("logging", { api: "../oops", llama: "console", verbosity: 1 }, 400);
+  await manage("logging", { api: "console", llama: "both", verbosity: 6 }, 400);
+  await manage("logging", { api: "console", llama: "both", verbosity: 2 });
+  restartStudio();
+  assert.equal((await manage("status")).logging.llama, "both");
+  await start();
+  assert.equal((await fetch(base + MANAGEMENT + "monitor")).status, 404);
+  assert.equal((await fetch(base + MANAGEMENT + "report")).status, 404);
+  assert.equal((await fetch(base + "/slots")).status, 404);
+  assert.equal((await fetch(base + "/metrics")).status, 404);
+});
+
+test("missing backend data is unknown and model unload clears queue state", async t => {
+  const { manage, state } = await setup(t, (req, res) => {
+    res.writeHead(503);
+    res.end("loading");
+  });
+  const { queue } = await manage("monitor");
+  assert.equal(queue.processing, null);
+  assert.equal(queue.queued, null);
+  assert.equal(queue.slots, null);
+  state.model = null;
+  assert.equal((await manage("monitor")).queue, null);
+});
+
+test("logs distinguish headers, first streamed output and late errors without leaking keys or input", { timeout: 8000 }, async t => {
+  let stream;
+  const { manage, start, base, lines } = await setup(t, (req, res) => {
+    if (req.url === "/metrics") return res.end("llamacpp:requests_deferred 2\n");
+    if (req.url === "/slots") return res.end("[]");
+    stream = res;
+    res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+    res.flushHeaders();
+  });
+  const { secret } = await manage("keys", { name: "privateName" }, 201);
+  await start();
+  const res = await fetch(base + "/v1/chat/completions?api_key=privateQuery", {
+    method: "POST", headers: { Authorization: "Bearer " + secret, "Content-Type": "application/json" },
+    body: '{"messages":[{"role":"user","content":"privateInput"}]}',
+  });
+  const reader = res.body.getReader();
+  const pref = 'data: {"choices":[{"delta":{"role":"assistant"}}]}\r\n\r\n: ping\n\ndata: {"prompt_progress":{"processed":1}}\n\n';
+  stream.write(pref);
+  await reader.read();
+  const active = (await manage("monitor")).active[0];
+  assert.equal(active.status, 200);
+  assert.equal(active.firstTokenMs, null);
+  assert.equal(active.peakQueue, 2);
+  stream.write('data: {"choices":[{"del');
+  await reader.read();
+  stream.write('ta":{"reasoning_content":"privateReply"}}]}\n\n');
+  await reader.read();
+  stream.end('data: {"error":{"message":"out of memory privateInput"}}\n\n');
+  while (!(await reader.read()).done) {}
+  const snapshot = await manage("monitor");
+  const row = snapshot.recent[0];
+  assert.equal(snapshot.inFlight, 0);
+  assert.equal(row.phase, "Failed");
+  assert.match(row.error, /Out of memory/);
+  assert(row.firstTokenMs != null && row.firstTokenMs >= row.headersMs && row.durationMs >= row.firstTokenMs);
+  assert.equal(lines.filter(line => line.includes("durationMs=")).length, 1);
+  assert.match(lines.join("\n"), /POST \/v1\/chat\/completions .*headersMs=.*firstTokenMs=.*durationMs=/);
+  const output = lines.join("\n") + JSON.stringify(snapshot) + JSON.stringify(await manage("report"));
+  assert(!output.includes(secret));
+  assert.doesNotMatch(output, /private|Authorization|api_key/);
+});
+
+test("request history covers validation, model errors, JSON timings and client cancellation before headers", { timeout: 8000 }, async t => {
+  const waiting = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const { manage, start, base, lines } = await setup(t, (req, res) => {
+    if (req.url === "/metrics") return res.end("");
+    if (req.url === "/slots") return res.end("[]");
+    if (req.url === "/v1/models") {
+      res.once("close", closed.resolve);
+      waiting.resolve();
+      return;
+    }
+    if (req.url === "/v1/completions") {
+      res.writeHead(400);
+      return res.end('{"error":{"type":"exceed_context_size_error","n_prompt_tokens":8200,"n_ctx":8192}}');
+    }
+    res.end('{"choices":[{"text":"private data"}],"usage":{"prompt_tokens":123,"completion_tokens":12},"timings":{"prompt_ms":98,"predicted_ms":400,"predicted_per_second":30}}');
+  });
+  await start();
+  const controller = new AbortController();
+  const result = fetch(base + "/v1/models", { signal: controller.signal }).catch(err => err.name);
+  await waiting.promise;
+  assert.equal((await manage("monitor")).active[0].phase, "Awaiting headers");
+  controller.abort();
+  assert.equal(await result, "AbortError");
+  await closed.promise;
+  for (const path of ["/v1/chat/completions", "/v1/completions"]) {
+    const response = await fetch(base + path, { method: "POST", body: "{}", headers: { "Content-Type": "application/json" } });
+    await response.text();
+  }
+  const { secret } = await manage("keys", { name: "safe" }, 201);
+  assert.equal((await fetch(base + "/v1/models")).status, 401);
+  assert.equal((await fetch(base + "/v1/" + secret)).status, 404);
+  const { recent, inFlight } = await manage("monitor");
+  assert.equal(inFlight, 0);
+  assert.deepEqual(recent.map(r => r.status), [404, 401, 400, 200, null]);
+  assert.match(recent[2].error, /8200 input, 8192 context/);
+  assert.equal(recent[3].firstTokenMs, null);
+  assert.equal(recent[3].outputTokens, 12);
+  assert.equal(recent[3].generationMs, 400);
+  assert.match(recent[4].error, /Client disconnected.*headers/);
+  assert(!lines.join("").includes(secret));
+  assert.doesNotMatch(lines.join(""), /private data/);
+});
+
+test("a stalled request logs slot progress before the client times out, even without a dashboard", { timeout: 8500 }, async t => {
+  const { manage, base, start, lines } = await setup(t, (req, res) => {
+    if (req.url === "/metrics") return res.end("llamacpp:requests_deferred 1\nllamacpp:requests_processing 1\n");
+    if (req.url === "/slots") return res.end(JSON.stringify([{
+      id: 0, id_task: 26, n_prompt_tokens_processed: 1528, next_token: [{ n_decoded: 0 }], is_processing: true,
+    }]));
+    // Withhold response headers until the caller cancels.
+    req.resume();
+  });
+  await start();
+  const controller = new AbortController();
+  const reply = fetch(base + "/v1/chat/completions", {
+    signal: controller.signal, method: "POST", body: "{}", headers: { "Content-Type": "application/json" },
+  }).catch(e => e.name);
+  for (let i = 0; i < 55 && !lines.some(line => line.includes("processing=1")); i++) {
+    await new Promise(r => setTimeout(r, 100));
+  }
+  controller.abort();
+  assert.equal(await reply, "AbortError");
+  assert.match(lines.join("\n"), /processing=1 queued=1 slot0\(task=26,prompt=1528,generated=0\).*#1 Awaiting headers/);
+  for (let i = 0; i < 10 && !lines.some(line => line.includes("durationMs=")); i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  const { recent, samples } = await manage("report");
+  assert.equal(samples[0].queue.queued, 1);
+  assert.equal(samples[0].queue.slots[0].processed, 1528);
+  assert.equal(samples[0].waiting[0].id, recent[0].id);
+  assert.equal((await manage("monitor")).samples, undefined);
+  assert.equal(recent[0].peakQueueBeforeHeaders, 1);
+  assert.equal(recent[0].headersMs, null);
+  assert.equal(recent[0].firstTokenMs, null);
+  assert.equal(recent[0].error, "Client disconnected before headers");
+});
+
+test("unreadable model lists and upstream resets show as distinct 502 failures", async t => {
+  const { start, base, manage } = await setup(t, (req, res) => {
+    if (req.url === "/v1/models") return res.end("invalid upstream response");
+    if (req.url === "/v1/completions") return res.destroy();
+    res.end("[]");
+  });
+  await start();
+  assert.equal((await fetch(base + "/v1/models")).status, 502);
+  assert.equal((await fetch(base + "/v1/completions", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  })).status, 502);
+  const { recent } = await manage("monitor");
+  assert.match(recent[0].error, /ECONNRESET/);
+  assert.match(recent[1].error, /Invalid JSON/);
+  assert.deepEqual(recent.map(r => r.status), [502, 502]);
 });

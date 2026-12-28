@@ -3,6 +3,8 @@ const fs = require("node:fs");
 const http = require("node:http");
 const { isIP } = require("node:net");
 const os = require("node:os");
+const { createMonitor } = require("./llm-monitor.cjs");
+const { createRequestTracker } = require("./api-requests.cjs");
 
 const LOCAL = "127.0.0.1";
 const DEFAULT_PORT = 10087;
@@ -153,11 +155,14 @@ function readConfig(file) {
 }
 
 // Keep the studio UI, model controls and llama.cpp administration off the shared port.
-function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBytes, studioHost = LOCAL }) {
+function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBytes, studioHost = LOCAL, logging, getResources }) {
   let config;
   let listener = null;
   let host = studioHost;
   let starting = false;
+  const log = logging?.api ?? ((message, error) => (error ? console.error : console.log)("[api-server]", message));
+  const readMonitor = createMonitor(getBackend);
+  const requests = createRequestTracker(log, readMonitor, getResources);
 
   function save(next) {
     const temp = file + "." + crypto.randomUUID() + ".tmp";
@@ -172,12 +177,12 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
   }
 
   function status() {
-    const { model, loading, optimizing } = getBackend();
+    const { model, loading, optimizing, runtime } = getBackend();
     return {
       running: Boolean(listener), host, port: config.port,
       studioHost, studioLocal: loopback(studioHost),
       addresses: lanAddresses().filter(i => i.address !== studioHost),
-      model, loading, optimizing,
+      model, loading, optimizing, runtime, logging: logging?.settings(),
       keys: config.keys.map(({ id, name, suffix }) => ({ id, name, suffix })),
     };
   }
@@ -192,8 +197,11 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
   }
 
   function serve(req, res) {
-    const reject = (status, message, type = "invalid_request_error") =>
+    const request = requests.begin(req, res);
+    const reject = (status, message, type = "invalid_request_error") => {
+      request.fail(message);
       reply(res, status, { error: { message, type, code: status } });
+    };
     const address = requestHost(req.headers.host, config.port);
     const loopbackHost = loopback(address);
     const allowed = loopback(host)
@@ -226,15 +234,18 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
     const forward = (body) => {
       if (res.destroyed) return;
       if (post) trackChat(res);
+      request.sent();
       const upstream = http.request({
         hostname: LOCAL, port, method: req.method, path,
         headers: post ? { "Content-Type": "application/json", "Content-Length": body.length } : {},
       }, (response) => {
+        request.headers(response);
         // Only the successful model list needs buffering. Stream completions and errors as received.
         if (path === "/v1/models" && response.statusCode === 200) {
           return readModelList(response, backend).then(list => {
             if (!res.destroyed) reply(res, 200, list);
-          }).catch(() => {
+          }).catch(err => {
+            request.fail(err instanceof SyntaxError ? "Invalid JSON in model list" : "Could not read the model list.");
             if (!res.destroyed && !res.headersSent) reject(502, "Could not read the model list.", "server_error");
           });
         }
@@ -242,11 +253,19 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
           "Content-Type": response.headers["content-type"] || "application/json",
           "Cache-Control": "no-store",
         });
-        response.on("error", () => res.destroy());
+        // Send actual backend headers immediately, even while the model is
+        // processing a long prompt. Never fabricate an early 200 response.
+        res.flushHeaders();
+        response.on("error", err => {
+          if (!res.destroyed) request.fail("Backend stream disconnected (" + (err.code || "read error") + ")");
+          res.destroy();
+        });
         response.pipe(res);
       });
       res.once("close", () => upstream.destroy());
-      upstream.on("error", () => {
+      upstream.on("error", err => {
+        if (res.destroyed) return;
+        request.fail(`llama.cpp on port ${port} disconnected (${err.code || "request failed"})`);
         if (res.headersSent) res.destroy();
         else if (!res.destroyed) reject(502, "The text model disconnected.", "server_error");
       });
@@ -261,7 +280,10 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
       if (size > maxBodyBytes) return reject(413, "Request is too large.");
       chunks.push(chunk);
     });
-    req.on("error", () => res.destroy());
+    req.on("error", () => {
+      request.fail("Client disconnected during upload");
+      res.destroy();
+    });
     req.on("end", () => {
       if (size > maxBodyBytes) return;
       const current = getBackend();
@@ -292,6 +314,7 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
       if (port !== config.port) save({ ...config, port });
       host = address;
       listener = server;
+      log(`Listening on ${address}:${port}`);
     } catch (err) {
       server.close();
       if (err.statusCode) throw err;
@@ -302,6 +325,10 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
   }
 
   function stop() {
+    if (listener) {
+      requests.stop();
+      log(`Stopped listening on ${host}:${config.port}`);
+    }
     listener?.close();
     listener?.closeAllConnections();
     listener = null;
@@ -312,17 +339,29 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
     // Handle this before ULS's permissive CORS handler. A different site may
     // neither manage listeners nor read a newly issued secret.
     if (!canManage(req, studioHost)) {
+      log("Dashboard access denied (403)", true);
       return reply(res, 403, { error: "Manage the API server from the ULS dashboard on the configured studio host." });
     }
     try {
       config ??= readConfig(file);
       const action = req.url.slice(MANAGEMENT.length);
       if (req.method === "GET" && action === "status") return reply(res, 200, status());
+      if (req.method === "GET" && (action === "monitor" || action === "report")) {
+        const data = requests.snapshot(await readMonitor(), action === "report");
+        if (action === "report") {
+          const { architecture, backend, slots, context, shared, fallback, placement, verbosity } = getBackend().runtime || {};
+          data.runtime = { architecture, backend, slots, context, shared, fallback, placement, verbosity };
+        }
+        return reply(res, 200, data);
+      }
       if (req.method !== "POST") fail(405, "Use POST for this operation.");
       const body = await readBody(req).catch(() => fail(400, "Invalid JSON request."));
       if (!body || typeof body !== "object") fail(400, "Invalid API server settings.");
       if (starting) fail(409, "The API server is starting. Try again in a moment.");
-      if (action === "start") {
+      if (action === "logging" && logging) {
+        logging.configure(body);
+        log("Logging settings saved");
+      } else if (action === "start") {
         await start(body);
       } else if (action === "stop") {
         stop();
@@ -344,9 +383,10 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
       }
       reply(res, 200, status());
     } catch (err) {
-      reply(res, err.statusCode || 500, {
-        error: err.statusCode ? err.message : "Check app/config/api-server.json and restart ULS.",
-      });
+      const status = err.statusCode || 500;
+      const error = err.statusCode ? err.message : "Check app/config/api-server.json and restart ULS.";
+      log(`Dashboard HTTP ${status} | ${error}`, true);
+      reply(res, status, { error });
     }
   }
 

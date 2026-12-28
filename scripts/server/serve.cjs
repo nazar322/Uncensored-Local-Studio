@@ -26,6 +26,8 @@ const {
   NVIDIA_ARGS, parseNvidiaSmi, parseLlamaDeviceList, gpuName, gpuTelemetry, llamaDevices, backendGpus, deviceMemory, sharedGpu,
 } = require("./gpu.cjs");
 const { createApiServer, MANAGEMENT: API_SERVER_PATH } = require("./api-server.cjs");
+const { createRuntimeLog } = require("./runtime-log.cjs");
+const { StringDecoder } = require("node:string_decoder");
 
 const HF_MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 const hfModelCache = new Map();
@@ -121,6 +123,7 @@ const LLM_BACKEND_PATHS = {
   macX64: path.join(ROOT, "app", "llm-backend", "mac", "x64", "llama-server"),
 };
 const LLM_CONFIG_DIR = path.join(ROOT, "app", "config");
+const runtimeLog = createRuntimeLog(path.join(ROOT, "app"));
 const LLM_MODEL_SETTINGS_PATH = path.join(LLM_CONFIG_DIR, "llm-model-settings.json");
 const LLM_BENCHMARK_PATH = path.join(LLM_CONFIG_DIR, "llm-benchmarks.json");
 if (!fs.existsSync(LLM_CONFIG_DIR)) {
@@ -1590,7 +1593,7 @@ async function findAvailableLlmPort() {
   for (let port = 28121; port <= 28160; port += 1) {
     const candidate = await checkPort(port);
     if (candidate.available) {
-      console.log(`  [llm] Preferred port ${PREFERRED_LLM_PORT} is busy; using ${port} instead.`);
+      runtimeLog.llama(`Preferred port ${PREFERRED_LLM_PORT} is busy. Using ${port} instead.`);
       return port;
     }
   }
@@ -1629,6 +1632,8 @@ function resolveSystemLlamaServer() {
 // Device discovery and model launch must resolve the same bundled libraries.
 function llamaServerEnv(binaryPath) {
   const env = { ...process.env };
+  // One log destination policy for probes and launches. Avoid a second native file sink.
+  delete env.LLAMA_ARG_LOG_FILE;
   const key = osPlatform === "linux" ? "LD_LIBRARY_PATH" : osPlatform === "darwin" ? "DYLD_LIBRARY_PATH" : null;
   if (key) env[key] = path.dirname(binaryPath) + (env[key] ? ":" + env[key] : "");
   return env;
@@ -2655,7 +2660,7 @@ async function killLlm() {
 
   const released = await waitForPortAvailable(procPort, 5000);
   if (!released) {
-    console.warn(`  [llm] Port ${procPort} is still busy after stopping llama.cpp.`);
+    runtimeLog.llama(`Port ${procPort} is still busy after stopping llama.cpp.`, true);
   }
 }
 
@@ -4001,7 +4006,8 @@ async function startLlm(globals = {}, retryContext) {
           lastBackendBinary: llmSettings.backendBinary,
           lastSettings: {
             threads: llmSettings.threads,
-            contextSize: llmSettings.contextSize,
+            contextSize: llmSettings.contextPlan.tokens,
+            parallelSlots: llmSettings.parallelSlots,
             gpuLayers: llmSettings.gpuLayers,
             cacheTypeK: llmSettings.cacheTypeK,
             cacheTypeV: llmSettings.cacheTypeV,
@@ -4020,7 +4026,7 @@ async function startLlm(globals = {}, retryContext) {
           profile: profile.name,
           error: message.slice(-500),
         });
-        console.warn(`  [llm] Load failed on ${backend.mode} (${profile.name}): ${message}`);
+        runtimeLog.llama(`Load failed on ${backend.mode} (${profile.name}): ${message}`, true);
         await killLlm();
       }
     }
@@ -4069,6 +4075,7 @@ function buildLlmLaunch(settings, backend, model, port) {
     loadProfile: loadProfile.name || "requested",
     threads: Math.max(1, Math.min(64, Number(settings.threads) || 4)),
     contextSize: loadProfile.contextSize ?? settings.contextSize,
+    verbosity: runtimeLog.verbosity,
     requestedGpuLayers, gpuLayers,
     batchSize, ubatchSize: Math.max(32, Math.min(batchSize, Number(loadProfile.ubatchSize ?? settings.ubatchSize) || 512)),
     flashAttn: !isSyclBackend && (loadProfile.flashAttn ?? settings.flashAttn),
@@ -4153,10 +4160,10 @@ function buildLlmLaunch(settings, backend, model, port) {
     "--alias", effective.apiModelId,
     "--host", "127.0.0.1",
     "--port", String(port),
-    "-lv", "1",
+    "-lv", String(effective.verbosity),
     "--threads", String(effective.threads),
     "--n-gpu-layers", String(effective.gpuLayers),
-    "--parallel", "1",
+    "--parallel", String(effective.parallelSlots),
     // Missing max_tokens inherits the server's prediction budget. Override
     // environment defaults so a chat cannot shift out its own history.
     "--no-context-shift", "--n-predict", "-1",
@@ -4225,7 +4232,7 @@ async function startLlmWithBackend(settings, backend, model, trial = null) {
   // arguments and normal server logs unchanged.
   if (trial) args[args.indexOf("-lv") + 1] = "4";
   args[args.indexOf("--port") + 1] = String(PORT_LLM);
-  llmSettings = { ...effective, launchCommand: commandText(backend.path, args) };
+  llmSettings = { ...effective, placement: {}, launchCommand: commandText(backend.path, args) };
   const spawnEnv = llamaServerEnv(backend.path);
 
   // CUDA-specific optimizations
@@ -4244,54 +4251,60 @@ async function startLlmWithBackend(settings, backend, model, trial = null) {
     spawnEnv.ZES_ENABLE_SYSMAN = "1";
   }
 
-  console.log("  [llm] Starting:", backend.path, args.join(" "));
+  runtimeLog.llama("Starting " + llmSettings.launchCommand);
   const proc = spawn(backend.path, args, { stdio: "pipe", env: spawnEnv, windowsHide: true });
   const procSeq = ++llmProcSeq;
   llmProc = proc;
   proc.on("error", err => {
     if (llmProc !== proc) return;
     llmError = err.message;
+    runtimeLog.llama("Process error: " + llmError, true);
     llmProc = null;
     llmReady = false;
   });
-  let partialLine = "";
-  function logOutput(data, stream, prefix) {
-    if (!trial) return stream.write(prefix + data);
-    const lines = (partialLine + data).split(/\r?\n/);
-    partialLine = lines.pop().slice(-2048);
-    for (const line of lines) readOffload(line, trial.placement);
-  }
-  proc.stdout.on("data", (data) => {
+  function logLine(output) {
+    if (!output) return;
+    const failed = /^(?:[\d.]+\s+)?E\s/.test(output) || (/error|failed/i.test(output) && !/no error/i.test(output));
+    if (!trial || failed) runtimeLog.llama(output, failed);
     if (llmProc !== proc) return;
-    logOutput(data.toString(), process.stdout, "  [llm] ");
-  });
-  proc.stderr.on("data", (data) => {
-    if (llmProc !== proc) return;
-    const output = data.toString();
-    logOutput(output, process.stderr, "  [llm-err] ");
+    readOffload(output, trial?.placement || llmSettings.placement);
     if (/Vulkan\d+\s*:/i.test(output)) llmSettings.backendMode = "Vulkan GPU";
     else if (/CUDA\d+\s*:/i.test(output)) llmSettings.backendMode = "CUDA GPU";
     else if (/(HIP|ROCm)\d*\s*:/i.test(output)) llmSettings.backendMode = "ROCm GPU";
     else if (/SYCL\d+\s*:/i.test(output)) llmSettings.backendMode = "SYCL GPU";
     else if (/Metal/i.test(output) && /GPU|device/i.test(output)) llmSettings.backendMode = "Metal GPU";
     else if (/\-\s+CPU\s+:/i.test(output) && llmSettings.backendMode.startsWith("Auto")) llmSettings.backendMode = "CPU";
-    if (/error|failed/i.test(output) && !/no error/i.test(output)) {
+    if (failed) {
       llmError = output.trim().slice(-1200);
       const unknownArch = output.match(/unknown model architecture:\s*'([^']+)'/i);
       if (unknownArch) {
         llmError = `${LLAMA_CPP_UNSUPPORTED_ARCHITECTURES[unknownArch[1].toLowerCase()] || `This llama.cpp build does not support the '${unknownArch[1]}' architecture. Re-run setup to update the backend, or pick a different model.`}\n${llmError}`.slice(-1400);
       }
     }
-  });
-  proc.on("exit", (code) => {
+  }
+  // Native logs can split a UTF-8 character or a diagnostic across writes.
+  // Keep independent buffers so stdout and stderr never splice lines together.
+  for (const pipe of [proc.stdout, proc.stderr]) {
+    const decoder = new StringDecoder("utf8");
+    let tail = "";
+    pipe.on("data", chunk => {
+      const lines = (tail + decoder.write(chunk)).split(/[\r\n]+/);
+      tail = lines.pop();
+      for (const line of lines) logLine(line);
+      if (tail.length > 65536) { logLine(tail.slice(0, 65536)); tail = ""; }
+    });
+    pipe.once("end", () => logLine(tail + decoder.end()));
+  }
+  proc.on("exit", (code, signal) => {
+    const reason = signal ? "signal " + signal : "code " + code;
     if (llmProc !== proc) {
-      console.log("  [llm] stale process exited with code", code);
+      runtimeLog.llama(`Stopped process ${procSeq} (${reason})`);
       return;
     }
     llmReady = false;
     llmProc = null;
-    if (code !== 0 && code !== null && !llmError) llmError = `llama.cpp exited with code ${code}`;
-    console.log("  [llm] exited with code", code, `(process ${procSeq})`);
+    if (code !== 0 && !llmError) llmError = `llama.cpp exited with ${reason}`;
+    runtimeLog.llama(`Process ${procSeq} exited with ${reason}`, code !== 0);
   });
 
   await waitForLlmReady(backend.key === "cpu" ? 720 : 360, proc, effective.apiModelId, trial?.signal);
@@ -4300,6 +4313,8 @@ async function startLlmWithBackend(settings, backend, model, trial = null) {
     if (llmProc !== proc) throw new Error("llama.cpp stopped while reading model capabilities.");
     Object.assign(llmSettings, reasoningCapabilities(props, llmSettings.enableThinking));
     recordActualContext(llmSettings, props?.default_generation_settings?.n_ctx);
+    llmSettings.contextSize = llmSettings.contextPlan.actualTokens ?? llmSettings.contextPlan.slotTokens;
+    runtimeLog.llama(`Ready on port ${PORT_LLM} | ${llmSettings.backendMode} | ${llmSettings.parallelSlots} slots | ${llmSettings.contextSize} tokens per slot`);
   }
   llmReady = true;
   return launch.snapshot;
@@ -5840,7 +5855,8 @@ async function measureLlmTrial(plan, backend, model, state, signal) {
     const url = `http://127.0.0.1:${PORT_LLM}`;
     const props = await requestJson(url + "/props", null, 10000, signal);
     const actualContext = props.default_generation_settings?.n_ctx;
-    if (actualContext && actualContext !== plan.effective.contextSize && actualContext !== plan.effective.contextPlan.allocatedTokens) {
+    if (actualContext && actualContext !== plan.effective.contextPlan.slotTokens &&
+        actualContext !== Math.floor(plan.effective.contextSize / plan.effective.parallelSlots)) {
       throw new Error("The backend changed the context size during fitting.");
     }
     state.phase = "Warming up";
@@ -5908,8 +5924,7 @@ function beginOptimization(body) {
     state.current = "";
     if (previous.ready) {
       try {
-        await startLlmWithBackend(previous.settings, originalBackend, model);
-        llmSettings = { ...previous.settings, launchCommand: llmSettings.launchCommand };
+        await startLlmWithBackend({ ...previous.settings, contextSize: previous.settings.contextPlan.tokens }, originalBackend, model);
       } catch (err) {
         await killLlm();
         state.restoreError = `Could not reload the previous settings. ${err.message}`;
@@ -5941,6 +5956,8 @@ function trackChat(res) {
 
 const apiServer = createApiServer({
   studioHost: HOST_FRONTEND,
+  logging: runtimeLog,
+  getResources: getTelemetry,
   file: path.join(LLM_CONFIG_DIR, "api-server.json"),
   reservedPorts: () => [
     PORT_FRONTEND, PORT_LLM, PORT_BACKEND, PORT_SPEECH, PORT_TTS,
@@ -5951,6 +5968,15 @@ const apiServer = createApiServer({
     return {
       port: PORT_LLM,
       model: llmReady && !optimizing ? llmSettings.apiModelId : null,
+      processId: llmProcSeq,
+      runtime: llmReady && !optimizing ? {
+        filename: llmSettings.model, architecture: llmSettings.architecture,
+        defaultProfileMode: !globalProfileDefaults || globalProfileDefaults.has(llmSettings.model) ? "global" : "auto",
+        backend: llmSettings.backendMode, slots: llmSettings.parallelSlots,
+        fallback: llmSettings.loadProfile === "safe" || Boolean(llmSettings.backendFallbacks?.length),
+        verbosity: llmSettings.verbosity, context: llmSettings.contextPlan?.actualTokens,
+        shared: llmSettings.contextPlan?.unified, placement: llmSettings.placement,
+      } : null,
       actualContext: llmSettings.contextPlan?.actualTokens,
       contextLimitsOutput: true,
       loading: Boolean(llmProc && !llmReady && !optimizing),
@@ -6515,12 +6541,12 @@ function isOomError(msg) {
 }
 
 async function retryLowerContext() {
-  const currentCtx = llmSettings.contextSize || 4096;
+  const currentCtx = llmSettings.contextPlan?.tokens || llmSettings.contextSize || 4096;
   const nextLimit = nextLowerContext(currentCtx);
   if (!nextLimit) {
     throw new Error("Cannot lower context size any further.");
   }
-  console.log(`  [llm] Retrying with lower context limit: ${nextLimit} (was ${currentCtx})`);
+  runtimeLog.llama(`Retrying with lower context limit: ${nextLimit} (was ${currentCtx})`);
   
   const active = llmSettings;
   await runExclusiveLlmOperation(() => startLlm(active, nextLimit));
@@ -6777,9 +6803,9 @@ async function benchmarkLlmModel(settings = {}) {
 
   if (previous.ready && previous.model && previous.model === filename && winner) {
     try {
-      await startLlm({ ...previous.settings, model: filename, preferredBackend: winner.backendKey });
+      await startLlm({ ...previous.settings, contextSize: previous.settings.contextPlan.tokens, model: filename, preferredBackend: winner.backendKey });
     } catch (err) {
-      console.warn("  [llm] Failed to restore text model after benchmark:", err.message || err);
+      runtimeLog.llama("Failed to restore text model after benchmark: " + (err.message || err), true);
     }
   }
 
@@ -7583,6 +7609,7 @@ async function shutdown() {
   await killLlm();
   await stopSpeech();
   await stopTts();
+  await runtimeLog.flush();
   process.exit(0);
 }
 process.on("SIGINT", shutdown);

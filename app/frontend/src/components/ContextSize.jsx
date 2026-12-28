@@ -133,12 +133,15 @@ export function ContextEstimate({ plan, pending }) {
   return (
     <div className="context-estimate" aria-live="polite">
       <dl>
-        <div><dt>Planned context</dt><dd>{tokenCount(tokens)} tokens</dd></div>
+        <div><dt>{plan.slots > 1 ? "Total context" : "Planned context"}</dt><dd>{tokenCount(tokens)} tokens</dd></div>
         <div><dt>Native limit</dt><dd>{nativeTokens ? tokenCount(nativeTokens) : "Unknown"}</dd></div>
         <div><dt>Est. KV cache</dt><dd>{cache ? memory(cache.kvCacheBytes) : "Unknown"}</dd></div>
         {cache?.recurrentLayers > 0 && <div><dt>Recurrent state</dt>
           <dd>{cache.recurrentBytes == null ? "Unknown" : memory(cache.recurrentBytes)}</dd></div>}
       </dl>
+      {plan.slots > 1 && <p>{plan.unified
+        ? `${plan.slots} slots share a unified cache of ${tokenCount(plan.slotTokens)} tokens.`
+        : `${plan.slots} parallel slots · ${tokenCount(plan.slotTokens)} tokens per request, including the reply.`}</p>}
       {plan.gpuMemory?.length > 1 && <p>
         Usable VRAM after reserves · {plan.gpuMemory.map(g => g.id + " " + memory(g.usableBytes)).join(" · ")}.
         {" "}The actual split depends on which layers fit on each GPU.
@@ -192,7 +195,7 @@ export function GlobalContextSize({ settings, activeModel, onChange }) {
         </span>
       </label>
       {model.profileMode === "auto" && <p className="row-item-meta">
-        This model uses Automatic. Choose Global settings in Model properties to apply these values.
+        Automatic uses the global slot count and chooses the context and hardware settings for this model.
       </p>}
       {model.profileMode === "custom" && <p className="row-item-meta">
         This estimate uses global settings. The model’s Custom overrides may change it.

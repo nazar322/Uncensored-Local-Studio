@@ -151,6 +151,7 @@ function App() {
         const parsed = JSON.parse(saved);
         return {
           ...parsed,
+          parallelSlots: parsed.parallelSlots ?? 1,
           enableThinking: parsed.enableThinking === true,
           ...migrateResponseSettings(parsed),
         };
@@ -158,6 +159,7 @@ function App() {
     }
     return {
       contextSize: 0,
+      parallelSlots: 1,
       temperature: 0.7,
       systemPrompt: "You are a helpful local AI assistant.",
       threads: Math.max(4, Math.min(16, (navigator.hardwareConcurrency || 4) - 2)),
@@ -826,6 +828,8 @@ function App() {
 
         {activeTab === "api" && (
           <ApiServer
+            telemetry={telemetry}
+            textSettings={textSettings}
             showConfirm={showConfirm}
             openTextModels={() => {
               setActiveModelType("text");

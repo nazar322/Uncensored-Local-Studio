@@ -157,6 +157,40 @@ test("Auto respects native limits and missing metadata while explicit contexts r
   }
 });
 
+test("multiple slots split the context and duplicate recurrent state without multiplying the KV budget", () => {
+  const p = plan(q4, { contextSize: 262144, parallelSlots: 2 });
+  const single = plan(q4, { contextSize: 262144 });
+  assert.equal(p.slotTokens, 131072);
+  assert.equal(p.cache.kvCacheBytes, single.cache.kvCacheBytes);
+  assert.equal(p.cache.recurrentBytes, single.cache.recurrentBytes * 2);
+  const settings = { contextPlan: p };
+  recordActualContext(settings, 131072);
+  assert.equal(settings.contextSize, 131072);
+  assert.equal(p.allocatedTokens, 262144);
+  recordActualContext(settings, 65536);
+  assert.equal(p.allocatedTokens, 131072);
+  assert.equal(p.cache.kvCacheBytes, single.cache.kvCacheBytes / 2);
+  const uneven = plan(q4, { contextSize: 4096, parallelSlots: 3 });
+  assert.equal(uneven.slotTokens, 1536);
+  assert.equal(uneven.allocatedTokens, 4608);
+  const shared = plan(q4, { contextSize: 4096, parallelSlots: 2 }, memory, ["--kv-unified"]);
+  assert.equal(shared.slotTokens, 4096);
+  recordActualContext({ contextPlan: shared }, 4096);
+  assert.equal(shared.allocatedTokens, 4096);
+});
+
+test("the native limit applies per slot and a capped slot can still reserve a larger cache", () => {
+  const small = { ...dense, fields: { ...dense.fields, context_length: 8192 } };
+  const fits = plan(small, { contextSize: 16384, parallelSlots: 2 });
+  assert.equal(fits.slotTokens, 8192);
+  assert(!fits.warnings.some(w => w.includes("native")));
+  const capped = plan(small, { contextSize: 65536, parallelSlots: 2 });
+  assert.equal(capped.slotTokens, 8192);
+  assert(capped.warnings.some(w => w.includes("native")));
+  recordActualContext({ contextPlan: capped }, 8192);
+  assert.equal(capped.allocatedTokens, 65536);
+});
+
 test("manual launches retain exact argv size while the runtime reports the fitted, padded context", () => {
   const p = plan(q4, { contextSize: 65537 });
   assert.equal(p.tokens, 65537);

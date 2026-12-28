@@ -2,13 +2,13 @@ const os = require("node:os");
 
 // Only launch settings belong here. Prompt text and sampling options stay in the chat.
 const DEFAULTS = {
-  preferredBackend: "auto", contextSize: 0, gpuLayers: -1,
+  preferredBackend: "auto", contextSize: 0, gpuLayers: -1, parallelSlots: 1,
   threads: Math.min(16, Math.max(4, os.cpus().length - 2)),
   batchSize: 512, ubatchSize: 512, cacheTypeK: "q8_0", cacheTypeV: "q8_0",
   mmap: true, mlock: false, lazyMode: "auto", flashAttn: true, cachePrompt: true,
 };
 const MAX_CONTEXT_SIZE = 1024 * 1024;
-const ranges = { contextSize: [0, MAX_CONTEXT_SIZE], threads: [1, 64], gpuLayers: [-1, 999], batchSize: [64, 2048], ubatchSize: [32, 2048] };
+const ranges = { contextSize: [0, MAX_CONTEXT_SIZE], parallelSlots: [1, 16], threads: [1, 64], gpuLayers: [-1, 999], batchSize: [64, 2048], ubatchSize: [32, 2048] };
 const choices = {
   cacheTypeK: ["q4_0", "q8_0", "f16"], cacheTypeV: ["q4_0", "q8_0", "f16"],
   lazyMode: ["auto", "on", "off"],
@@ -51,7 +51,10 @@ function resolveSettings(globalSettings = {}, profile) {
       if (globalSettings[key] != null) result[key] = globalSettings[key];
     }
   }
+  // Concurrency is a serving preference even when the hardware profile is automatic.
+  result.parallelSlots = globalSettings.parallelSlots ?? DEFAULTS.parallelSlots;
   Object.assign(result, overrides);
+  validateRange("parallelSlots", result.parallelSlots);
   validateRange("contextSize", result.contextSize);
   return {
     ...result, profileMode: mode, extraArgs: extraArgs || "",

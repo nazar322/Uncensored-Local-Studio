@@ -175,6 +175,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
               {select("preferredBackend", "Backend", [["auto", "Auto"], ...info.backends.map(b => [b.key, b.key.toUpperCase()])])}
               {numeric("gpuLayers", "GPU layers (−1 for auto)", -1, 999, -1)}
               {numeric("threads", "CPU threads", 1, 64, 4)}
+              {numeric("parallelSlots", "Parallel slots (1–16)", 1, 16, 1)}
               {select("flashAttn", "Flash attention", switches)}
               {numeric("batchSize", "Batch size", 64, 2048, 512)}
               {numeric("ubatchSize", "Micro batch size", 32, 2048, 512)}
@@ -209,6 +210,7 @@ export default function ModelProperties({ model, globals, onClose, onSaved }) {
           <div className="model-summary">
             <strong>{preview.backendKey.toUpperCase()}</strong>
             <span>{preview.threads} threads</span>
+            <span>{preview.parallelSlots} {preview.parallelSlots === 1 ? "slot" : "slots"}</span>
             <span>{preview.gpuLayers < 0 ? "Auto GPU layers" : `${preview.gpuLayers} GPU layers`}</span>
             {!preview.contextPlan && <span>{preview.contextSize.toLocaleString()} context</span>}
             {preview.engramOnDemand && <span>Engram on demand</span>}
