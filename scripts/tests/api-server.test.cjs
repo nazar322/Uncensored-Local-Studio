@@ -32,7 +32,7 @@ function getModelsStatus(port, authority, key) {
   });
 }
 
-async function setup(t, handler) {
+async function setup(t, handler, studioHost = host) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uls-api-"));
   const file = path.join(dir, "api-server.json");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -40,7 +40,7 @@ async function setup(t, handler) {
   const state = { port: backend.address().port, model: "local.gguf", chats: 0 };
   function create() {
     return createApiServer({
-      file, getBackend: () => state, reservedPorts: () => [10086], maxBodyBytes: 1024,
+      file, studioHost, getBackend: () => state, reservedPorts: () => [10086], maxBodyBytes: 1024,
       trackChat(res) {
         state.chats++;
         res.once("close", () => state.chats--);
@@ -65,11 +65,100 @@ async function setup(t, handler) {
   await new Promise(resolve => probe.close(resolve));
   const base = `http://${host}:${port}`;
   return {
-    state, file, url, manage, port, base,
+    state, file, url, manage, port, base, studio,
     start: () => manage("start", { port, host }),
     restartStudio() { api.stop(); api = create(); },
   };
 }
+
+// Simulate the VPS network while keeping the test listeners on loopback.
+function remoteDashboard(studio, address) {
+  const client = { host: `${address}:1420`, peer: "198.51.100.42" };
+  studio.prependListener("request", req => {
+    Object.defineProperty(req.socket, "remoteAddress", { value: client.peer, configurable: true });
+    req.headers.host = client.host;
+    if (req.method === "POST") req.headers.origin = client.origin ?? `http://${client.host}`;
+  });
+  return client;
+}
+
+function simulateBind(t, peer) {
+  const network = { peer };
+  const listenLocal = http.Server.prototype.listen;
+  t.mock.method(http.Server.prototype, "listen", function (number, requested, callback) {
+    network.bound = requested;
+    this.prependListener("request", req => {
+      Object.defineProperty(req.socket, "remoteAddress", { value: network.peer, configurable: true });
+    });
+    return listenLocal.call(this, number, host, callback);
+  });
+  return network;
+}
+
+test("default studio rejects management from a remote peer even with a loopback Host", async t => {
+  const { studio, manage } = await setup(t);
+  const client = remoteDashboard(studio, "203.0.113.5");
+  await manage("status", undefined, 403);
+  client.host = "localhost:1420";
+  await manage("keys", { name: "Remote" }, 403);
+});
+
+test("wildcard studio manages a keyed API from the dashboard's public IP", async t => {
+  const address = "203.0.113.5";
+  const { studio, manage, url, port, restartStudio } = await setup(t, (req, res) => res.end('{"data":[]}'), "0.0.0.0");
+  const client = remoteDashboard(studio, address);
+  const network = simulateBind(t, client.peer);
+  const status = await manage("status");
+  assert.equal(status.host, "0.0.0.0");
+  assert.equal(status.studioHost, status.host);
+  assert.equal(status.studioLocal, false);
+  assert.equal((await fetch(url + "status")).status, 403);
+  assert.match((await manage("start", { port, host: status.host }, 400)).error, /API key/);
+  for (const origin of ["http://example.org:1420", `http://${address}:1421`, "null"]) {
+    client.origin = origin;
+    await manage("keys", { name: "Wrong origin" }, 403);
+  }
+  delete client.origin;
+  client.host = "other.example:1420";
+  await manage("status", undefined, 403);
+  client.host = `${address}:1420`;
+  const { secret, keys } = await manage("keys", { name: "Remote" }, 201);
+  assert.equal(keys.length, 1);
+  await manage("start", { port, host: "203.0.113.99" }, 400);
+  await manage("start", { port, host: status.host });
+  assert.equal(network.bound, "0.0.0.0");
+  const authority = `${address}:${port}`;
+  assert.equal(await getModelsStatus(port, authority), 401);
+  assert.equal(await getModelsStatus(port, authority, "uls_invalid"), 401);
+  assert.equal(await getModelsStatus(port, authority, secret), 200);
+  assert.equal(await getModelsStatus(port, `${address}:80`, secret), 403);
+  assert.equal(await getModelsStatus(port, `other.example:${port}`, secret), 403);
+  assert.equal((await manage("stop", {})).host, "0.0.0.0");
+  restartStudio();
+  assert.equal((await manage("status")).running, false);
+  await manage("start", { port });
+  assert.equal(network.bound, "0.0.0.0");
+  assert.equal((await manage("revoke", { id: keys[0].id })).running, false);
+});
+
+test("a specific studio IP is the API default and cannot be widened to all interfaces", async t => {
+  const address = "203.0.113.5";
+  const { studio, manage, port } = await setup(t, (req, res) => res.end('{"data":[]}'), address);
+  const client = remoteDashboard(studio, address);
+  const network = simulateBind(t, client.peer);
+  const { secret } = await manage("keys", { name: "Remote" }, 201);
+  await manage("start", { port, host: "0.0.0.0" }, 400);
+  await manage("start", { port });
+  assert.equal(network.bound, address);
+  assert.equal(await getModelsStatus(port, `${address}:${port}`, secret), 200);
+  assert.equal(await getModelsStatus(port, `203.0.113.6:${port}`, secret), 403);
+  await manage("stop", {});
+  await manage("start", { port, host });
+  assert.equal(network.bound, host);
+  assert.equal((await manage("stop", {})).host, address);
+  client.host = "203.0.113.6:1420";
+  await manage("status", undefined, 403);
+});
 
 test("server starts only on request and keeps model controls off the client port", async t => {
   const { state, url, manage, port, base, start } = await setup(t);
@@ -265,24 +354,14 @@ test("LAN mode binds the selected address and requires both a private peer and a
   }));
   const { secret } = await manage("keys", { name: "Tablet" }, 201);
 
-  // Exercise the LAN request handler using only loopback sockets on the test machine.
-  const listenLocal = http.Server.prototype.listen;
-  let bound;
-  let peer = "192.168.1.9";
-  t.mock.method(http.Server.prototype, "listen", function (number, requested, callback) {
-    bound = requested;
-    this.prependListener("request", req => {
-      Object.defineProperty(req.socket, "remoteAddress", { value: peer, configurable: true });
-    });
-    return listenLocal.call(this, number, host, callback);
-  });
+  const network = simulateBind(t, "192.168.1.9");
   const get = key => getModelsStatus(port, `${address}:${port}`, key);
   await manage("start", { port, host: address });
-  assert.equal(bound, address);
+  assert.equal(network.bound, address);
   assert.equal(await get(), 401);
   assert.equal(await get(secret), 200);
   assert.equal(await getModelsStatus(port, `host.docker.internal:${port}`, secret), 403);
-  peer = "203.0.113.7";
+  network.peer = "203.0.113.7";
   assert.equal(await get(secret), 403);
   assert.equal((await manage("stop", {})).host, host);
 });

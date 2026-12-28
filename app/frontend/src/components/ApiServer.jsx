@@ -68,12 +68,15 @@ export default function ApiServer({ openTextModels, showConfirm }) {
   }, [busy]);
 
   const running = status?.running;
+  const studioHost = status?.studioHost ?? LOCAL;
   const host = draft.host ?? status?.host;
   const port = draft.port ?? status?.port;
   const valid = /^\d+$/.test(port) && Number(port) >= 1024 && Number(port) <= 65535;
-  const base = valid ? `http://${host}:${Number(port)}/v1` : "";
-  const lan = host !== LOCAL;
-  const needsKey = lan && !status?.keys.length;
+  // A wildcard such as 0.0.0.0 is not a destination for remote clients.
+  const clientHost = host === studioHost && host !== LOCAL ? window.location.hostname : host;
+  const base = valid ? `http://${clientHost}:${Number(port)}/v1` : "";
+  const network = host !== LOCAL && (host !== studioHost || !status?.studioLocal);
+  const needsKey = network && !status?.keys.length;
   const locked = Boolean(busy || offline);
   const state = !running ? "Stopped" : status.model ? "Running" : "Waiting for model";
 
@@ -158,12 +161,14 @@ export default function ApiServer({ openTextModels, showConfirm }) {
                   <span className="settings-select-wrap">
                     <select className="settings-select" value={host} disabled={locked || running}
                       onChange={e => { setDraft({ ...draft, host: e.target.value }); setError(""); }}>
+                      {studioHost !== LOCAL && <option value={studioHost}>Same as studio ({studioHost})</option>}
                       <option value={LOCAL}>This computer only</option>
                       {status.addresses.map(({ address, name }) => (
                         <option key={address} value={address}>LAN · {name} ({address})</option>
                       ))}
-                      {!status.addresses.length && <option disabled>No private LAN address available</option>}
-                      {lan && !status.addresses.some(i => i.address === host) && <option disabled value={host}>{host} unavailable</option>}
+                      {studioHost === LOCAL && !status.addresses.length && <option disabled>No private LAN address available</option>}
+                      {host !== LOCAL && host !== studioHost && !status.addresses.some(i => i.address === host) &&
+                        <option disabled value={host}>{host} unavailable</option>}
                     </select>
                     <ChevronDown size={15} className="settings-select-chevron" aria-hidden="true" />
                   </span>
@@ -174,9 +179,10 @@ export default function ApiServer({ openTextModels, showConfirm }) {
                     aria-invalid={!valid} onChange={e => { setDraft({ ...draft, port: e.target.value }); setError(""); }} />
                 </label>
                 {!valid && <p className="api-notice" role="alert">Enter a port between 1024 and 65535.</p>}
-                {lan && <p className="row-item-meta" role="status">
-                  {needsKey && <strong>Create an API key below to enable LAN access. </strong>}
-                  Use a trusted network. HTTP sends keys and messages without encryption.
+                {network && <p className="row-item-meta" role="status">
+                  {needsKey && <strong>Create an API key below to enable network access. </strong>}
+                  {host === studioHost && "Restrict access to the dashboard. Anyone who can open it can create API keys. "}
+                  HTTP sends keys and messages without encryption.
                 </p>}
               </div>
             </div>
@@ -231,6 +237,7 @@ export default function ApiServer({ openTextModels, showConfirm }) {
             <p className="row-item-meta api-key-hint">
               {status.keys.length
                 ? "Every request to this port requires a key in the Authorization header (Bearer)."
+                : network ? "Network access requires an API key."
                 : "Local apps can connect without a key. Creating a key will require one for every request to this port."}
             </p>
           </>}

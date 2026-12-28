@@ -1,6 +1,7 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
+const { isIP } = require("node:net");
 const os = require("node:os");
 
 const LOCAL = "127.0.0.1";
@@ -15,6 +16,38 @@ const routes = new Map([
 
 function privateIPv4(address) {
   return /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(address);
+}
+
+function loopback(address) {
+  return [LOCAL, "localhost", "::1", "::ffff:127.0.0.1"].includes(address);
+}
+
+function requestHost(authority, port) {
+  const parts = /^(?:\[([a-f\d:.]+)\]|([\w.-]+))(?::(\d+))?$/i.exec(authority || "");
+  if (!parts || (port && parts[3] !== String(port))) return null;
+  return (parts[1] || parts[2]).toLowerCase();
+}
+
+// A wildcard is a listen address. Clients send the actual IP in Host.
+// Do not accept arbitrary DNS names on an unauthenticated studio.
+function matchesStudioHost(address, studioHost) {
+  if (studioHost === "0.0.0.0" || studioHost === "::") {
+    return address === "localhost" || isIP(address) !== 0;
+  }
+  return address === studioHost.toLowerCase();
+}
+
+function canManage(req, studioHost) {
+  const { host, origin } = req.headers;
+  const address = requestHost(host);
+  if (!address || req.headers["x-uls-api"] !== "1") return false;
+  if (loopback(address)) {
+    // The local Vite proxy uses different loopback ports for the UI and backend.
+    return loopback(req.socket.remoteAddress) &&
+      (!origin || /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(origin));
+  }
+  return !loopback(studioHost) && matchesStudioHost(address, studioHost) &&
+    (!origin || origin === `http://${host}` || origin === `https://${host}`);
 }
 
 function lanAddresses() {
@@ -120,10 +153,10 @@ function readConfig(file) {
 }
 
 // Keep the studio UI, model controls and llama.cpp administration off the shared port.
-function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBytes }) {
+function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBytes, studioHost = LOCAL }) {
   let config;
   let listener = null;
-  let host = LOCAL;
+  let host = studioHost;
   let starting = false;
 
   function save(next) {
@@ -141,7 +174,9 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
   function status() {
     const { model, loading, optimizing } = getBackend();
     return {
-      running: Boolean(listener), host, port: config.port, addresses: lanAddresses(),
+      running: Boolean(listener), host, port: config.port,
+      studioHost, studioLocal: loopback(studioHost),
+      addresses: lanAddresses().filter(i => i.address !== studioHost),
       model, loading, optimizing,
       keys: config.keys.map(({ id, name, suffix }) => ({ id, name, suffix })),
     };
@@ -149,7 +184,7 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
 
   function authorized(req, loopbackHost) {
     // Docker's hostname always requires a key, even on the local listener.
-    if (!config.keys.length) return host === LOCAL && loopbackHost;
+    if (!config.keys.length) return loopback(host) && loopbackHost;
     const match = /^Bearer (uls_[\w-]+)$/i.exec(req.headers.authorization || "");
     if (!match) return false;
     const hash = Buffer.from(digest(match[1]), "hex");
@@ -159,11 +194,13 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
   function serve(req, res) {
     const reject = (status, message, type = "invalid_request_error") =>
       reply(res, status, { error: { message, type, code: status } });
-    const authority = req.headers.host?.toLowerCase();
-    const loopbackHost = authority === `${LOCAL}:${config.port}` || authority === `localhost:${config.port}`;
-    const allowed = host === LOCAL
-      ? loopbackHost || authority === `host.docker.internal:${config.port}`
-      : authority === `${host}:${config.port}` && privateIPv4(req.socket.remoteAddress);
+    const address = requestHost(req.headers.host, config.port);
+    const loopbackHost = loopback(address);
+    const allowed = loopback(host)
+      ? loopbackHost || address === "host.docker.internal"
+      : host === studioHost
+        ? matchesStudioHost(address, studioHost)
+        : address === host && privateIPv4(req.socket.remoteAddress);
     if (!listener || !allowed) {
       return reject(403, "This address is not allowed.");
     }
@@ -235,13 +272,15 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
     });
   }
 
-  async function start({ port, host: address }) {
+  async function start({ port, host: address = studioHost }) {
     if (listener) fail(409, "Stop the API server before changing its settings.");
     if (!validPort(port)) fail(400, "Choose a port between 1024 and 65535.");
     if (reservedPorts().includes(port)) fail(409, `Port ${port} is reserved by ULS. Choose another port.`);
-    if (address !== LOCAL) {
-      if (!lanAddresses().some(i => i.address === address)) fail(400, "Choose an available private network address.");
-      if (!config.keys.length) fail(400, "Create an API key before sharing on the local network.");
+    if (address !== LOCAL && address !== studioHost && !lanAddresses().some(i => i.address === address)) {
+      fail(400, "Choose the studio address or an available private network address.");
+    }
+    if (!loopback(address) && !config.keys.length) {
+      fail(400, "Create an API key before sharing over the network.");
     }
     const server = http.createServer(serve);
     starting = true;
@@ -266,17 +305,14 @@ function createApiServer({ file, getBackend, reservedPorts, trackChat, maxBodyBy
     listener?.close();
     listener?.closeAllConnections();
     listener = null;
-    host = LOCAL;
+    host = studioHost;
   }
 
   async function manage(req, res, readBody) {
     // Handle this before ULS's permissive CORS handler. A different site may
     // neither manage listeners nor read a newly issued secret.
-    const local = [LOCAL, "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress);
-    const loopback = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
-    if (!local || !loopback.test(req.headers.host) || req.headers["x-uls-api"] !== "1" ||
-        (req.headers.origin && !loopback.test(req.headers.origin.replace(/^https?:\/\//, "")))) {
-      return reply(res, 403, { error: "Manage the API server from ULS on this computer." });
+    if (!canManage(req, studioHost)) {
+      return reply(res, 403, { error: "Manage the API server from the ULS dashboard on the configured studio host." });
     }
     try {
       config ??= readConfig(file);

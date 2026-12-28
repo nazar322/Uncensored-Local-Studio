@@ -67,7 +67,7 @@ Already have the weights? Put text GGUFs in `app/llm-models/` or [link them in p
 Use the current text model in an OpenAI-compatible client while keeping the ULS chat open.
 
 1. Load a model in **Models → Text**, then open **API Server** in the sidebar.
-2. Leave **Access** on **This computer only**, choose a free port and select **Start server**.
+2. For local use, choose **This computer only** under **Access**, choose a free port and select **Start server**. For remote use, see [network access](#api-keys-and-network-access).
 3. Copy **Base URL** (initially `http://127.0.0.1:10087/v1`) and **Model ID** into the client. If the client requires an API key and you have no keys in ULS, enter `local`.
 
 | Method | Path | Purpose |
@@ -93,13 +93,17 @@ ULS launches llama.cpp with context shifting off. Input and output share one win
 
 Refresh the client's model list after reloading a model with a different window. ARX uses the detected size for new profiles. For an existing profile, select **Use 32K (From API)** or the corresponding detected size and save the profile.
 
-### API keys and LAN access
+### API keys and network access
 
 Enter a name and select **Create key**. Copy the key before leaving the page. ULS stores a hash in `app/config/api-server.json` and shows the full key only once. Creating the first key immediately requires `Authorization: Bearer <key>` on every request to this port. Use **Revoke** to remove a client's key. Revoking the last key stops the API server.
 
 For a client running in **Docker Desktop** on the same computer, keep **Access** set to **This computer only**. Set the client's **Base URL** to `http://host.docker.internal:10087/v1` (adjust the port if needed) and use a key created in ULS. Requests to `host.docker.internal` always require a valid ULS key.
 
 To connect another device, stop the API server, create a key, select the private IPv4 address of your network under **Access**, then start the server. Use the displayed LAN address and key on the other device. Choose a trusted network because HTTP sends keys and messages without encryption.
+
+The API server defaults to the studio's `UAIS_HOST` address (`127.0.0.1` when unset). On a Linux server, `UAIS_HOST=0.0.0.0 ./linux.sh` lets you manage the API from the dashboard at the server's IP address. Choose **Same as studio (0.0.0.0)**, create a key and select **Start server** to listen on all IPv4 interfaces. The **Base URL** uses the IP you opened in the browser. To listen on a single interface, set `UAIS_HOST` to its IP instead.
+
+**Restrict both ports to trusted clients before enabling remote access.** The dashboard (default `1420`) has no login. Anyone who can reach it can manage the server and create keys. The API port (default `10087`) requires a key for network access. Use a VPN or encrypted tunnel on untrusted networks.
 
 These controls apply to the selected API port. The studio UI (normally `1420`) and the internal llama.cpp port (normally `10086`) stay separate. The internal port remains accessible to programs on this computer without a ULS API key.
 
@@ -368,7 +372,7 @@ For `GLIBC_2.38 not found`, check the [Linux prerequisites](#hardware-and-accele
 <details>
 <summary>Can I open the studio from another device?</summary>
 
-The UI binds to `127.0.0.1` by default and has no login. Setting `UAIS_HOST=0.0.0.0` allows anyone who can reach the port to use the studio. Keep the default unless you intend to share access on a trusted network.
+The UI binds to `127.0.0.1` by default and has no login. Setting `UAIS_HOST=0.0.0.0` allows anyone who can reach the port to use the studio, including the [API server controls](#api-keys-and-network-access). Restrict access to trusted clients.
 
 </details>
 

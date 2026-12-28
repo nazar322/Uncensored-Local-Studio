@@ -36,6 +36,7 @@ function readPort(value, fallback) {
   return Number.isInteger(port) && port > 0 && port < 65536 ? port : fallback;
 }
 
+const HOST_FRONTEND = process.env.UAIS_HOST || "127.0.0.1";
 const PORT_FRONTEND = readPort(process.env.PORT || process.env.FRONTEND_PORT, 1420);
 const PREFERRED_BACKEND_PORT = readPort(process.env.BACKEND_PORT || process.env.SD_BACKEND_PORT, 8080);
 const PREFERRED_LLM_PORT = readPort(process.env.LLM_PORT, 10086);
@@ -5939,6 +5940,7 @@ function trackChat(res) {
 }
 
 const apiServer = createApiServer({
+  studioHost: HOST_FRONTEND,
   file: path.join(LLM_CONFIG_DIR, "api-server.json"),
   reservedPorts: () => [
     PORT_FRONTEND, PORT_LLM, PORT_BACKEND, PORT_SPEECH, PORT_TTS,
@@ -7556,12 +7558,12 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
 server.timeout = 0; // Disable socket timeout for large model uploads/downloads
 
 // Local-only by default: the UI has no login. Set UAIS_HOST=0.0.0.0 to share it on your network.
-server.listen(PORT_FRONTEND, process.env.UAIS_HOST || "127.0.0.1", () => {
+server.listen(PORT_FRONTEND, HOST_FRONTEND, () => {
   console.log("");
   console.log("  ============================================================");
   console.log("   UNCENSORED AI STUDIO      |  Running");
   console.log("   Server Build: " + SERVER_BUILD);
-  console.log("   Frontend : http://localhost:" + PORT_FRONTEND);
+  console.log("   Frontend : http://" + (net.isIPv6(HOST_FRONTEND) ? `[${HOST_FRONTEND}]` : HOST_FRONTEND) + ":" + PORT_FRONTEND);
   console.log("   Image API: http://127.0.0.1:" + PORT_BACKEND);
   console.log("   Text API : starts on http://127.0.0.1:" + PREFERRED_LLM_PORT);
   console.log("   Speech   : managed locally, API on frontend port");
