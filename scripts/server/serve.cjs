@@ -1024,7 +1024,9 @@ function pollLlamaVram() {
     physical.some(p => p.index === d.physicalIndex && p.freeMiB != null && p.usedMiB != null))) return;
   const sampledAt = Date.now();
   pollingLlama = true;
-  execFile(backend.path, ["--list-devices"], { windowsHide: true, timeout: 10000 }, (error, stdout, stderr) => {
+  execFile(backend.path, ["--list-devices"], {
+    env: llamaServerEnv(backend.path), windowsHide: true, timeout: 10000,
+  }, (error, stdout, stderr) => {
     pollingLlama = false;
     const devices = parseLlamaDeviceList([stdout, stderr].join("\n")).filter(d => !isVirtualOrSoftwareGpu(d.name));
     llamaSample = error || !devices.length ? null : { path: backend.path, sampledAt, devices };
@@ -1623,6 +1625,14 @@ function resolveSystemLlamaServer() {
   return "";
 }
 
+// Device discovery and model launch must resolve the same bundled libraries.
+function llamaServerEnv(binaryPath) {
+  const env = { ...process.env };
+  const key = osPlatform === "linux" ? "LD_LIBRARY_PATH" : osPlatform === "darwin" ? "DYLD_LIBRARY_PATH" : null;
+  if (key) env[key] = path.dirname(binaryPath) + (env[key] ? ":" + env[key] : "");
+  return env;
+}
+
 function describeLlmProbeFailure(result, output) {
   const text = String(output || "").trim().slice(-600);
   if (text) return text;
@@ -1650,6 +1660,7 @@ function probeLlmBackend(backend) {
 
   try {
     const result = spawnSync(backend.path, ["--list-devices"], {
+      env: llamaServerEnv(backend.path),
       encoding: "utf8",
       windowsHide: true,
       timeout: 10000,
@@ -4027,6 +4038,7 @@ function llamaServerSupportsFlag(binaryPath, flag) {
     let help = "";
     try {
       const result = spawnSync(binaryPath, ["--help"], {
+        env: llamaServerEnv(binaryPath),
         encoding: "utf8",
         windowsHide: true,
         timeout: 10000,
@@ -4213,16 +4225,8 @@ async function startLlmWithBackend(settings, backend, model, trial = null) {
   if (trial) args[args.indexOf("-lv") + 1] = "4";
   args[args.indexOf("--port") + 1] = String(PORT_LLM);
   llmSettings = { ...effective, launchCommand: commandText(backend.path, args) };
-  const spawnEnv = { ...process.env };
-  const backendDir = path.dirname(backend.path);
-  
-  // Platform library paths
-  if (osPlatform === "linux") {
-    spawnEnv.LD_LIBRARY_PATH = backendDir + (spawnEnv.LD_LIBRARY_PATH ? `:${spawnEnv.LD_LIBRARY_PATH}` : "");
-  } else if (osPlatform === "darwin") {
-    spawnEnv.DYLD_LIBRARY_PATH = backendDir + (spawnEnv.DYLD_LIBRARY_PATH ? `:${spawnEnv.DYLD_LIBRARY_PATH}` : "");
-  }
-  
+  const spawnEnv = llamaServerEnv(backend.path);
+
   // CUDA-specific optimizations
   if (backend.mode.includes("CUDA")) {
     // Multi-GPU: increase command buffer size (reduces CPU stalls)

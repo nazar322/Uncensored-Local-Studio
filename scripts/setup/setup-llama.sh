@@ -101,6 +101,7 @@ elif [[ "$PLATFORM" == "Linux" ]]; then
   else
     if has_command nvidia-smi || has_linux_gpu_vendor "0x10de"; then
       download_and_extract_optional "llama-$RELEASE-bin-ubuntu-cuda-12.8-x64.tar.gz" "$APP_DIR/llm-backend/linux/cuda" "NVIDIA CUDA acceleration"
+      bash "$SCRIPT_DIR/ensure-llama-cuda.sh" || echo "   !!   CUDA runtime repair failed. Continuing with the other text backends." >&2
     fi
     if has_command rocminfo || has_linux_gpu_vendor "0x1002"; then
       download_and_extract_optional "llama-$RELEASE-bin-ubuntu-rocm-10.0-x64.tar.gz" "$APP_DIR/llm-backend/linux/rocm" "AMD ROCm acceleration"

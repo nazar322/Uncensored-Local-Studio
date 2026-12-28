@@ -19,7 +19,7 @@ test("hardware, telemetry and preview reuse one NVIDIA sample and respect the CU
     fs.cpSync(path.join(__dirname, "..", dir), path.join(root, "scripts", dir), { recursive: true });
   }
   const original = process.env;
-  process.env = { ...original, LOCALAI_LLM_SYSTEM_SERVER: __filename, CUDA_VISIBLE_DEVICES: "1",
+  process.env = { ...original, LOCALAI_LLM_SYSTEM_SERVER: __filename, CUDA_VISIBLE_DEVICES: "1", LD_LIBRARY_PATH: "/opt/cuda/lib",
     LLAMA_ARG_DEVICE: "", LLAMA_ARG_SPLIT_MODE: "layer", LLAMA_ARG_FIT_TARGET: "1024" };
   t.after(() => { process.env = original; });
   const rows = [
@@ -27,12 +27,14 @@ test("hardware, telemetry and preview reuse one NVIDIA sample and respect the CU
     "1, GPU-bbb, NVIDIA A16, 16384, 8192, 8064, 87, 68",
   ];
   const calls = [];
+  const probes = new Map();
   t.mock.method(child, "execSync", () => "");
-  t.mock.method(child, "spawnSync", (binary, args) => {
+  t.mock.method(child, "spawnSync", (binary, args, options) => {
     if (/nvidia-smi/i.test(binary)) {
       calls.push(args);
       return { status: 0, stdout: rows.join("\n") };
     }
+    if (binary === __filename) probes.set(args[0], options.env);
     if (args[0] === "--list-devices") return { status: 0,
       stdout: "CUDA0: NVIDIA A16 (16384 MiB, 8064 MiB free)\nVulkan0: NVIDIA A16 (16384 MiB, 8064 MiB free)" };
     return { status: 0, stdout: "--load-mode --lazy-mode --fit --fit-target" };
@@ -78,6 +80,12 @@ test("hardware, telemetry and preview reuse one NVIDIA sample and respect the CU
   const { effective } = await request("llm/preview", {
     model: "test.gguf", profile: { mode: "custom", extraArgs: "--fit-target 2048" },
   });
+  for (const flag of ["--list-devices", "--help"]) {
+    const env = probes.get(flag);
+    assert.equal(env?.CUDA_VISIBLE_DEVICES, "1", flag);
+    if (process.platform === "linux") assert.equal(env.LD_LIBRARY_PATH, __dirname + ":/opt/cuda/lib");
+  }
+  assert.equal(process.env.LD_LIBRARY_PATH, "/opt/cuda/lib");
   assert.equal(effective.contextPlan.gpuMemory.length, 1);
   assert.equal(effective.contextPlan.gpuMemory[0].uuid, "GPU-bbb");
   assert.equal(effective.contextPlan.gpuMemory[0].usableBytes, (8064 - 2048) * 1024 ** 2);

@@ -19,7 +19,13 @@ while IFS= read -r server; do
   fi
 done < <(find "$LLM_ROOT" -maxdepth 2 -name llama-server -type f 2>/dev/null)
 
-[[ -n "$STALE" ]] || exit 0
+if [[ -z "$STALE" ]]; then
+  # A matching server release can still lack the separately shipped CUDA libraries.
+  if [[ "$TARGET" == linux && -x "$LLM_ROOT/cuda/llama-server" ]]; then
+    bash "$SCRIPT_DIR/ensure-llama-cuda.sh" || echo "   !!   CUDA runtime repair failed. Continuing with the other text backends." >&2
+  fi
+  exit 0
+fi
 
 echo ""
 echo "  Updating the llama.cpp text backend to $REQUIRED (installed: $STALE)..."

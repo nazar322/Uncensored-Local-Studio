@@ -342,6 +342,23 @@ The launcher serves `app/dist/`. Follow the [update instructions](#updating-an-e
 </details>
 
 <details>
+<summary>Linux sees the NVIDIA GPU but CUDA is missing from text model settings</summary>
+
+On Linux x86-64, setup and `./linux.sh` check the llama.cpp CUDA plugin. If it cannot find the CUDA 12 runtime or cuBLAS libraries, the launcher downloads the [matching runtime archive](https://github.com/ggml-org/llama.cpp/releases/tag/b13415) (about 594 MB for `b13415`) into the portable backend. The NVIDIA driver stays unchanged.
+
+If `nvidia-smi` lists the GPUs, run the repair and check device discovery from the project root.
+
+```bash
+bash scripts/setup/ensure-llama-cuda.sh
+cuda="$PWD/app/llm-backend/linux/cuda"
+LD_LIBRARY_PATH="$cuda${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$cuda/llama-server" --list-devices
+```
+
+Restart the studio once the expected CUDA devices appear. If the list is still empty, use `LD_LIBRARY_PATH="$cuda${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$cuda/libggml-cuda.so"` to check for unresolved dependencies.
+
+</details>
+
+<details>
 <summary>Linux reports a missing library or uses the wrong GPU</summary>
 
 For `GLIBC_2.38 not found`, check the [Linux prerequisites](#hardware-and-acceleration). On a dual-GPU system, check the indices in `vulkaninfo --summary` and set the image device explicitly, for example `SD_VULKAN_DEVICE=vulkan1 ./linux.sh`. If ROCm fails to initialize, check the host driver and try Vulkan.
