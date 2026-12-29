@@ -292,13 +292,15 @@ ULS keeps one text or image model active at a time to limit memory use. Unload t
 | Workspace | Engine and files | Model folder |
 | --- | --- | --- |
 | Chat | [llama.cpp](https://github.com/ggml-org/llama.cpp) · [single or split GGUF](#single-and-split-gguf-files), optional vision projector | `app/llm-models/` |
-| Images | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) · SD 1.5 and SDXL checkpoints (`.safetensors` or `.ckpt`), limited support for complete single-file GGUF checkpoints | `app/models/` |
+| Images | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) · SD 1.5 and SDXL checkpoints (`.safetensors` or `.ckpt`), Qwen Image 2.1, limited support for complete single-file GGUF checkpoints | `app/models/` |
 | Transcribe | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) · Whisper GGML `.bin` files | `app/speech-models/` |
 | Voice | Kokoro · manifests and assets installed through the model manager | `app/tts-models/` |
 
 Use **Models → Image** for image checkpoints. SD 1.5 is a good starting point on machines with limited RAM or VRAM. SDXL generally needs more memory. On compatible hardware, setup also supports OpenVINO image model folders in `app/openvino-models/` and Core ML on Apple Silicon.
 
-The image loader expects a complete checkpoint. Multi-component workflows such as Flux, HiDream, Hunyuan, Wan, Qwen Image and Z-Image are unsupported. LoRAs, ControlNet, VAEs, text encoders and diffusion-only weights cannot be loaded as standalone checkpoints.
+**Qwen Image 2.1** supports generation and photo editing on Windows x64 and Linux x86-64 (CPU, Vulkan or CUDA) and on Apple Silicon with macOS 26+. Choose Vulkan for AMD on Linux. The library downloads five files (about 11.6 GB) and keeps the four companion files in `app/models/components/`. The [Omni v0.2 weights](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized) are for non-commercial use under the Qwen Research License.
+
+Other image models need a complete checkpoint. Multi-component workflows such as Flux, HiDream, Hunyuan, Wan, other Qwen Image versions and Z-Image are unsupported. LoRAs, ControlNet, VAEs, text encoders and diffusion-only weights cannot be loaded as standalone checkpoints.
 
 <details>
 <summary>Example image models in the library</summary>

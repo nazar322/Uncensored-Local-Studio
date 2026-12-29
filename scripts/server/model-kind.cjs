@@ -9,7 +9,7 @@ const fs = require("fs");
 
 // Diffusion architectures stable-diffusion.cpp and city96's GGUF conversions write
 const IMAGE_ARCHITECTURES = new Set([
-  "sd1", "sd2", "sdxl", "sd3", "flux", "aura", "hyvid", "ltxv", "wan", "lumina2", "hidream", "cosmos", "chroma", "qwen_image",
+  "sd1", "sd2", "sdxl", "sd3", "flux", "aura", "hyvid", "ltxv", "wan", "lumina2", "hidream", "cosmos", "chroma", "qwen_image", "qwen_image21",
 ]);
 
 const { readGgufArchitecture } = require("./gguf-header.cjs");

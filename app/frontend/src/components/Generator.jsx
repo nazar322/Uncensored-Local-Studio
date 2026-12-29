@@ -42,6 +42,7 @@ import {
   modelDisplayName,
   normalizeModel
 } from "../services/api";
+import { isQwenImage21 } from "../utils/qwenImage.js";
 import "../styles/images.css";
 
 // Common sizes: the standard set suits SD 1.5 models, the large set suits SDXL / Flux.
@@ -509,8 +510,8 @@ function Generator({
         seed: result.seed,
         steps: constraints.steps,
         cfgScale: constraints.cfgScale,
-        width: constraints.width,
-        height: constraints.height,
+        width: result.width || constraints.width,
+        height: result.height || constraints.height,
         sampler: constraints.sampler,
         model: activeModel,
         mode: baseImage ? "img2img" : "txt2img",
@@ -1253,7 +1254,8 @@ function Generator({
               <X size={14} aria-hidden="true" />
             </button>
           </div>
-          <label className="images-strength" title="Lower stays closer to your image; higher gives more freedom. 0.7 is a good start.">
+          {/* Qwen edits from the description alone, so there is no strength to set */}
+          {!isQwenImage21(activeModel) && <label className="images-strength" title="Lower stays closer to your image; higher gives more freedom. 0.7 is a good start.">
             <span className="images-strength-label">Strength</span>
             <input
               type="range"
@@ -1266,7 +1268,7 @@ function Generator({
               aria-label="Transformation strength"
             />
             <span className="images-strength-value">{Number(constraints.denoisingStrength).toFixed(2)}</span>
-          </label>
+          </label>}
         </div>
       )}
 
