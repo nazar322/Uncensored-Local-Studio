@@ -32,6 +32,7 @@ fi
 
 NODE_BIN="$NODE_DIR/bin/node"
 NPM_BIN="$NODE_DIR/bin/npm"
+ENGINE_INSTALLER="$SCRIPT_DIR/../server/image-engine.cjs"
 
 # Check if filesystem supports symlinks
 USE_SYMLINKS=true
@@ -77,7 +78,7 @@ IMAGE_ENGINE_ONLY=0
 if [[ "${1:-}" == "--max-perf" ]]; then
   MAX_PERF=1
 elif [[ "${1:-}" == "--image-engine-only" ]]; then
-  # Used by update-image.sh: update installed Linux image engines and nothing else
+  # Used by update-image.sh to update only the image engines.
   IMAGE_ENGINE_ONLY=1
 fi
 
@@ -353,11 +354,11 @@ image_engine_version() {
 install_linux_image_engine() {
   local id="$1" archive_suffix="$2" label="$3" reject_pattern="${4:-}"
   local dir="$BACKEND_DIR/$id"
-  local staging="$BACKEND_DIR/.$id-new"
-  local zip="$TOOLS_DIR/sd-$id.zip"
+  local staging
   local skip_marker="$BACKEND_DIR/.$id-update-skipped"
   local old_works=0
 
+  if [[ $IMAGE_ENGINE_ONLY -eq 1 && -f "$dir/.keep-version" ]]; then return 0; fi
   if linux_backend_is_healthy "$dir/sd-server-$id" "$dir" "$reject_pattern"; then
     old_works=1
     case "$(image_engine_version "$id")" in
@@ -369,11 +370,11 @@ install_linux_image_engine() {
     fi
   fi
 
-  rm -rf "$staging"
-  mkdir -p "$staging" "$TOOLS_DIR"
+  staging="$(mktemp -d "$BACKEND_DIR/.$id-new-XXXXXX")" || return 1
+  local zip="$staging/engine.zip"
   if ! download_file "$SD_BASE_URL/sd-master-${SD_SHORT_HASH}-bin-Linux-Ubuntu-24.04-x86_64${archive_suffix}.zip" "$zip" "stable-diffusion.cpp $label (Linux x86_64)" ||
      ! extract_zip "$zip" "$staging/extracted" "$label"; then
-    rm -rf "$staging" "$zip"
+    rm -rf "$staging"
     return 1
   fi
   rm -f "$zip"
@@ -385,7 +386,9 @@ install_linux_image_engine() {
   rm -rf "$staging/extracted"
   chmod +x "$staging/sd-$id" "$staging/sd-server-$id" 2>/dev/null || true
 
-  if ! linux_backend_is_healthy "$staging/sd-server-$id" "$staging" "$reject_pattern"; then
+  if [[ ! -x "$staging/sd-$id" ]] ||
+     ! linux_backend_is_healthy "$staging/sd-server-$id" "$staging" "$reject_pattern" ||
+     ! "$NODE_BIN" "$ENGINE_INSTALLER" install "$id" "$staging" "$SD_RELEASE"; then
     rm -rf "$staging"
     if [[ $old_works -eq 1 ]]; then
       print_warn "The new $label does not start on this system. Keeping the installed version."
@@ -396,9 +399,6 @@ install_linux_image_engine() {
     return 1
   fi
 
-  echo "$SD_RELEASE" > "$staging/.backend-version"
-  rm -rf "$dir"
-  mv "$staging" "$dir"
   rm -f "$skip_marker"
   print_ok "$label installed."
 }
@@ -425,8 +425,37 @@ copy_macos_backend_from_extracted() {
   chmod +x "$target" 2>/dev/null || true
 }
 
+install_macos_image_engine() {
+  local dir="$BACKEND_DIR/metal" installed staging zip
+  if [[ $IMAGE_ENGINE_ONLY -eq 1 && -f "$dir/.keep-version" ]]; then return 0; fi
+  installed="$(image_engine_version metal)"
+  if [[ -x "$dir/sd" && ( "$installed" == "$SD_MAC_RELEASE" || "$installed" == source-* ) ]]; then
+    print_ok "macOS Metal backend already ready."
+    return 0
+  fi
+  if [[ ! -x "$dir/sd" && -x "$BACKEND_DIR/sd" && "$SD_MAC_RELEASE" == "$SD_LEGACY_RELEASE" ]]; then return 0; fi
+  staging="$(mktemp -d "$BACKEND_DIR/.metal-new-XXXXXX")" || return 1
+  zip="$staging/metal.zip"
+  if ! download_file "https://github.com/leejet/stable-diffusion.cpp/releases/download/$SD_MAC_RELEASE/sd-master-${SD_MAC_RELEASE##*-}-bin-Darwin-macOS-${SD_MAC_BUILD_OS}-arm64.zip" "$zip" "stable-diffusion.cpp Metal Backend (macOS arm64)" ||
+     ! extract_zip "$zip" "$staging/extracted" "macOS Metal Backend" ||
+     ! copy_macos_backend_from_extracted "$staging/extracted" "$staging"; then
+    rm -rf "$staging"
+    return 1
+  fi
+  rm -rf "$staging/extracted" "$zip"
+  if ! "$NODE_BIN" "$ENGINE_INSTALLER" install metal "$staging" "$SD_MAC_RELEASE"; then
+    rm -rf "$staging"
+    return 1
+  fi
+  print_ok "macOS Metal backend installed."
+}
+
 # ════════════════════════════════════════════════════════════════════════════
 if [[ $IMAGE_ENGINE_ONLY -eq 1 ]]; then
+  if [[ "$PLATFORM" == "Darwin" ]]; then
+    install_macos_image_engine || exit 1
+    exit 0
+  fi
   [[ "$PLATFORM" == "Linux" ]] || exit 0
   check_linux_runtime_abi && check_linux_runtime_dependencies || exit 1
   UPDATE_FAILED=0
@@ -532,19 +561,9 @@ if [[ "$PLATFORM" == "Darwin" ]]; then
     exit 1
   fi
 
-  MAC_BACKEND="$BACKEND_DIR/sd"
-  MAC_VERSION_FILE="$BACKEND_DIR/version.txt"
-  if [[ -x "$MAC_BACKEND" && "$(cat "$MAC_VERSION_FILE" 2>/dev/null || echo "$SD_LEGACY_RELEASE")" == "$SD_MAC_RELEASE" ]]; then
-    print_ok "macOS Metal backend already ready."
-  else
-    MAC_ZIP="$TOOLS_DIR/sd-mac-metal.zip"
-    download_file "https://github.com/leejet/stable-diffusion.cpp/releases/download/$SD_MAC_RELEASE/sd-master-${SD_MAC_RELEASE##*-}-bin-Darwin-macOS-${SD_MAC_BUILD_OS}-arm64.zip" "$MAC_ZIP" "stable-diffusion.cpp Metal Backend (macOS arm64)"
-    extract_zip "$MAC_ZIP" "$BACKEND_DIR/extracted" "macOS Metal Backend"
-    rm -f "$MAC_ZIP"
-    copy_macos_backend_from_extracted "$BACKEND_DIR/extracted" "$BACKEND_DIR"
-    echo "$SD_MAC_RELEASE" > "$MAC_VERSION_FILE"
-    rm -rf "$BACKEND_DIR/extracted"
-    print_ok "macOS Metal backend installed."
+  if ! install_macos_image_engine; then
+    if [[ ! -x "$BACKEND_DIR/metal/sd" && ! -x "$BACKEND_DIR/sd" ]]; then exit 1; fi
+    print_warn "Keeping the installed macOS Metal backend."
   fi
 
   # CoreML NPU Environment setup (macOS Apple Silicon only)
@@ -669,31 +688,11 @@ if [[ "$VENDOR" == "nvidia" ]]; then
           if cmake .. -DSD_CUDA=ON -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA_FORCE_MMQ=ON && \
              cmake --build . --config Release -j"$JOBS"; then
             
-            mkdir -p "$CUDA_BACKEND_DIR"
-            if [[ -f bin/sd-server ]]; then
-              cp bin/sd-server "$CUDA_BACKEND_DIR/sd-cuda"
-              cp bin/sd-server "$CUDA_BACKEND_DIR/sd-server-cuda"
+            if bash "$SCRIPT_DIR/../build/install-image-build.sh" cuda "$SD_RELEASE"; then
+              print_ok "CUDA backend compiled and installed successfully from source."
             else
-              print_fail "CUDA build succeeded but bin/sd-server was not found."
-              cd "$PUSHED_DIR"
-              exit 1
+              print_warn "CUDA verification failed. Keeping the installed backends."
             fi
-            
-            if [[ -f bin/sd ]]; then
-              cp bin/sd "$CUDA_BACKEND_DIR/sd-cli-cuda"
-            elif [[ -f bin/sd-cli ]]; then
-              cp bin/sd-cli "$CUDA_BACKEND_DIR/sd-cli-cuda"
-            fi
-            
-            find . -type f \( -name "*.so" -o -name "*.so.*" \) -exec cp {} "$CUDA_BACKEND_DIR/" \;
-            find . -type l -name "*.so.[0-9]" -exec cp -L {} "$CUDA_BACKEND_DIR/" \;
-            echo "source-$SD_RELEASE" > "$CUDA_BACKEND_DIR/.backend-version"
-            
-            chmod +x "$CUDA_BACKEND_DIR/sd-cuda" "$CUDA_BACKEND_DIR/sd-server-cuda" 2>/dev/null || true
-            if [[ -f "$CUDA_BACKEND_DIR/sd-cli-cuda" ]]; then
-              chmod +x "$CUDA_BACKEND_DIR/sd-cli-cuda" 2>/dev/null || true
-            fi
-            print_ok "CUDA backend compiled and installed successfully from source."
           else
             print_warn "CUDA backend build from source failed. Falling back to Vulkan."
           fi

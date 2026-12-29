@@ -51,6 +51,7 @@ if not exist "%TTS_RUNTIME%" (
 )
 if exist "%CUDA_BACKEND%" goto :launch
 if exist "%VULKAN_BACKEND%" goto :launch
+if exist "%APP%\backend\win\cpu\sd-cpu.exe" goto :launch
 set SETUP_REASON=No backend binary is installed.
 goto :run_setup
 

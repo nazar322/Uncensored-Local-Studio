@@ -258,33 +258,38 @@ $cudaRuntimeDlls = @("cublas64_12.dll", "cublasLt64_12.dll", "cudart64_12.dll")
 
 function Test-ImageEngineFiles {
     param([string]$Dir, [string]$ExeName)
-    return (Test-Path (Join-Path $Dir $ExeName)) -and (Test-Path (Join-Path $Dir "stable-diffusion.dll"))
+    foreach ($file in @($ExeName, "stable-diffusion.dll")) {
+        if ((Get-Item -LiteralPath (Join-Path $Dir $file) -ErrorAction SilentlyContinue).Length -le 0) { return $false }
+    }
+    return $true
 }
 
 # Install or update one image engine. The new files are prepared in a separate folder and only
 # replace the installed engine when complete, so a failed download never breaks a working setup.
 function Install-ImageEngine {
     param([string]$Id)
+    $ErrorActionPreference = "Stop"
     $engine      = $imageEngines[$Id]
     $winDir      = Join-Path $appDir "backend\win"
     $dest        = Join-Path $winDir $Id
-    $staging     = Join-Path $winDir "$Id-new"
-    $previous    = Join-Path $winDir "$Id-old"
+    $token       = [guid]::NewGuid().ToString("N")
+    $staging     = Join-Path $winDir ".$Id-new-$token"
     $versionFile = Join-Path $dest ".backend-version"
-    $installed   = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { "" }
+    $installed   = if (Test-Path $versionFile) { ([string](Get-Content $versionFile -Raw)).Trim() } else { "" }
+    if ($ImageEngineOnly -and (Test-Path (Join-Path $dest ".keep-version"))) { return $true }
 
-    if ((Test-ImageEngineFiles $dest $engine.Exe) -and ($installed -eq $engine.Version)) {
+    $needsCuda = $Id -eq "cuda" -and @($cudaRuntimeDlls | Where-Object { -not (Test-Path (Join-Path $dest $_)) }).Count -gt 0
+    if (-not $needsCuda -and (Test-ImageEngineFiles $dest $engine.Exe) -and ($installed -eq $engine.Version)) {
         Print-OK "$($engine.Label) already ready."
         return $true
     }
 
-    $zipPath = Join-Path $toolsDir "sd-$Id.zip"
-    $tempDir = Join-Path $toolsDir "sd-$Id-temp"
+    $zipPath = Join-Path $toolsDir "sd-$Id-$token.zip"
+    $tempDir = Join-Path $toolsDir "sd-$Id-$token"
+    $runtimeZip = Join-Path $toolsDir "cuda-dlls-$token.zip"
     try {
+        if (-not (Test-Path -LiteralPath $nodeExe)) { throw "The portable Node.js runtime is missing." }
         New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
-        foreach ($dir in @($staging, $tempDir)) {
-            if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
-        }
         New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
         if (-not (Invoke-RichDownload -Url $engine.Url -Dest $zipPath -Label "stable-diffusion.cpp $($engine.Label)")) { return $false }
@@ -302,37 +307,25 @@ function Install-ImageEngine {
             # The CUDA 12.8 runtime did not change, so reuse the installed copy (about 560 MB)
             foreach ($dll in $cudaRuntimeDlls) {
                 $existing = Join-Path $dest $dll
-                if ((Test-Path $existing) -and -not (Test-Path (Join-Path $staging $dll))) { Copy-Item $existing $staging -Force }
+                if (((Get-Item -LiteralPath $existing -ErrorAction SilentlyContinue).Length -gt 0) -and -not (Test-Path (Join-Path $staging $dll))) { Copy-Item $existing $staging -Force }
             }
             $missing = @($cudaRuntimeDlls | Where-Object { -not (Test-Path (Join-Path $staging $_)) })
             if ($missing.Count -gt 0) {
                 Print-Info "Downloading the matching portable CUDA 12.8 runtime..."
-                $runtimeZip = Join-Path $toolsDir "cuda-dlls.zip"
                 if (-not (Invoke-RichDownload -Url $cudaRuntimeUrl -Dest $runtimeZip -Label "CUDA 12.8 Runtime DLLs (stable-diffusion.cpp)")) { return $false }
                 Expand-WithProgress -ZipPath $runtimeZip -Destination $staging -Label "CUDA Runtime DLLs"
-                Remove-Item $runtimeZip -Force
             }
         }
-        Set-Content -Path (Join-Path $staging ".backend-version") -Value $engine.Version -Encoding ASCII
-
-        # Renaming fails as a whole while the engine is running, which leaves it untouched
-        if (Test-Path $previous) { Remove-Item $previous -Recurse -Force }
-        if (Test-Path $dest) { Rename-Item $dest "$Id-old" -ErrorAction Stop }
-        try {
-            Rename-Item $staging $Id -ErrorAction Stop
-        } catch {
-            if (Test-Path $previous) { Rename-Item $previous $Id }
-            throw
-        }
-        if (Test-Path $previous) { Remove-Item $previous -Recurse -Force -ErrorAction SilentlyContinue }
+        & $nodeExe (Join-Path $scriptDir "..\server\image-engine.cjs") install $Id $staging $engine.Version | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "The new engine could not be verified or activated." }
         Print-OK "$($engine.Label) installed successfully!"
         return $true
     } catch {
         Print-Warn "Could not install $($engine.Label): $($_.Exception.Message)"
         return $false
     } finally {
-        foreach ($path in @($zipPath, $tempDir, $staging)) {
-            if (Test-Path $path) { Remove-Item $path -Recurse -Force -ErrorAction SilentlyContinue }
+        foreach ($path in @($zipPath, $tempDir, $staging, $runtimeZip)) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
 }
@@ -447,7 +440,7 @@ if (-not (Install-ImageEngine "cpu")) { Print-Fail "Cannot install the CPU backe
 if ($hasNvidia -and -not (Install-ImageEngine "cuda")) {
     Print-Warn "The CUDA backend is not available. Continuing with the Vulkan backend."
 }
-if (-not (Install-ImageEngine "vulkan")) { Print-Fail "Cannot install the Vulkan backend."; Read-Host; exit 1 }
+if (-not (Install-ImageEngine "vulkan")) { Print-Warn "Vulkan is unavailable. The CPU backend is ready." }
 
 # ── Step 3: npm install ───────────────────────────────────────────────────────
 Print-Step 3 $steps "Setting up llama.cpp text backends (Vulkan + CPU)"

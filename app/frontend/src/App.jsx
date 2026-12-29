@@ -791,6 +791,8 @@ function App() {
         <div style={{ display: activeTab === "generator" ? "flex" : "none", flex: 1, flexDirection: "column", overflow: "hidden" }}>
           <Generator
             homeSignal={imagesHomeSignal}
+            telemetry={telemetry}
+            backendOptions={backendOptions}
             prompt={prompt}
             setPrompt={setPrompt}
             negativePrompt={negativePrompt}

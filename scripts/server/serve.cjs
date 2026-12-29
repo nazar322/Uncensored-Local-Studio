@@ -28,7 +28,8 @@ const {
 const { createApiServer, MANAGEMENT: API_SERVER_PATH } = require("./api-server.cjs");
 const { createRuntimeLog } = require("./runtime-log.cjs");
 const { StringDecoder } = require("node:string_decoder");
-const { componentsDir, findMultiFileModel, buildModelArgs, describeMissingComponents } = require("./multi-file-models.cjs");
+const { componentsDir, componentSize, componentBytes, findMultiFileModel, buildModelArgs, describeMissingComponents } = require("./multi-file-models.cjs");
+const { activateImageEngine, requireImageDevice } = require("./image-engine.cjs");
 
 const HF_MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 const hfModelCache = new Map();
@@ -59,7 +60,9 @@ const BACKEND_PATHS = {
   cuda: path.join(ROOT, "app", "backend", "win", "cuda", "sd-cuda.exe"),
   vulkan: path.join(ROOT, "app", "backend", "win", "vulkan", "sd-vulkan.exe"),
   cpu: path.join(ROOT, "app", "backend", "win", "cpu", "sd-cpu.exe"),
-  mac: path.join(ROOT, "app", "backend", "mac", "sd"),
+  mac: fs.existsSync(path.join(ROOT, "app", "backend", "mac", "metal", "sd"))
+    ? path.join(ROOT, "app", "backend", "mac", "metal", "sd")
+    : path.join(ROOT, "app", "backend", "mac", "sd"),
   linuxCpu: path.join(ROOT, "app", "backend", "linux", "cpu", "sd-server-cpu"),
   linuxVulkan: path.join(ROOT, "app", "backend", "linux", "vulkan", "sd-server-vulkan"),
   linuxRocm: path.join(ROOT, "app", "backend", "linux", "rocm", "sd-server-rocm"),
@@ -3138,6 +3141,13 @@ function backendAccepts(binaryPath, backendName) {
         : backendName === "rocm"
           ? "rocm0"
           : backendName;
+    // Recent sd-server builds validate the model path before selecting a GPU.
+    // The missing-file probe below is only reliable on older releases.
+    if (readImageEngineVersion(path.dirname(binaryPath)).includes(IMAGE_ENGINE_RELEASE)) {
+      requireImageDevice(binaryPath, cliBackendName);
+      backendSupportsFlags[binaryPath] = true;
+      return true;
+    }
     let probeArgs = [
       "--backend", cliBackendName,
       "--params-backend", cliBackendName,
@@ -3212,7 +3222,8 @@ function backendAccepts(binaryPath, backendName) {
     return reject(result.error
       ? `The backend could not be started: ${result.error.message}.`
       : `The backend exited (code ${result.status}) without starting.`);
-  } catch (_) {
+  } catch (error) {
+    backendValidationErrors[binaryPath] = error.message;
     return false;
   }
 }
@@ -4753,8 +4764,12 @@ function readImageEngineVersion(backendDir) {
 // Multi-file models crash older engines without a useful message, so explain it up front.
 function getEngineVersionIssue(modelPath, backendPath, backendType) {
   const family = findMultiFileModel(modelPath);
-  if (!family || osPlatform === "darwin") return null;
+  if (!family) return null;
   if (readImageEngineVersion(path.dirname(backendPath)).includes(IMAGE_ENGINE_RELEASE)) return null;
+  if (osPlatform === "darwin") return `${family.label} needs the new Metal image engine on macOS 26 or later. Run bash scripts/setup/setup.sh to update.`;
+  if (fs.existsSync(path.join(path.dirname(backendPath), ".keep-version"))) {
+    return `${family.label} requires a newer image engine. Automatic updates are paused after rollback. Run setup to update.`;
+  }
   if (osPlatform === "linux" && (backendType === "rocm" || backendType === "cuda")) {
     return `${family.label} does not work with the installed ${backendType.toUpperCase()} image engine. Choose Vulkan in the image settings${backendType === "cuda" ? ", or run `bash scripts/setup/setup.sh` to update CUDA" : ""}.`;
   }
@@ -4804,47 +4819,29 @@ function listFilesRecursive(dir) {
   return out;
 }
 
-function installImageBackendArchive(zipPath, backend, runtimeOnly = false) {
-  const tempDir = path.join(TOOLS, `image-backend-${backend.id}-extract-${Date.now()}`);
+function installImageBackendArchives(backend, archives) {
+  const parent = path.dirname(backend.destDir);
+  fs.mkdirSync(parent, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(parent, "." + backend.id + "-new-"));
+  const extracted = path.join(staging, "extracted");
   try {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-    fs.mkdirSync(tempDir, { recursive: true });
-    fs.mkdirSync(backend.destDir, { recursive: true });
-
-    const tar = spawnSync("tar.exe", ["-xf", zipPath, "-C", tempDir], { encoding: "utf8" });
-    if (tar.status !== 0) {
-      throw new Error((tar.stderr || tar.stdout || "Could not extract backend archive.").trim());
+    fs.mkdirSync(extracted);
+    for (const archive of archives) {
+      const tar = spawnSync("tar.exe", ["-xf", archive, "-C", extracted], { encoding: "utf8", windowsHide: true });
+      if (tar.status !== 0) throw new Error((tar.stderr || tar.stdout || "Could not extract backend archive.").trim());
     }
-
-    const files = listFilesRecursive(tempDir);
-    if (runtimeOnly) {
-      const dlls = files.filter((file) => path.extname(file).toLowerCase() === ".dll");
-      if (dlls.length === 0) throw new Error("CUDA runtime archive did not contain any DLL files.");
-      for (const file of dlls) fs.copyFileSync(file, path.join(backend.destDir, path.basename(file)));
-      cachedBackendOptions = null;
-      return;
+    for (const file of listFilesRecursive(extracted)) {
+      const name = path.basename(file);
+      if (!/\.(dll|exe)$/i.test(name)) continue;
+      const target = name.toLowerCase() === "sd-server.exe" ? backend.exeName : name;
+      fs.renameSync(file, path.join(staging, target));
     }
-    const exeSource = files.find((file) => ["sd-server.exe", "sd.exe"].includes(path.basename(file).toLowerCase()));
-    const dllSource = files.find((file) => path.basename(file).toLowerCase() === backend.requiredDll.toLowerCase());
-    if (!exeSource || !dllSource) {
-      throw new Error("Backend archive did not contain the expected stable-diffusion executable and DLL.");
-    }
-
-    fs.copyFileSync(exeSource, path.join(backend.destDir, backend.exeName));
-    fs.copyFileSync(dllSource, path.join(backend.destDir, backend.requiredDll));
-    for (const file of files) {
-      const ext = path.extname(file).toLowerCase();
-      if (ext !== ".dll" && ext !== ".exe") continue;
-      if (file === exeSource) continue;
-      fs.copyFileSync(file, path.join(backend.destDir, path.basename(file)));
-    }
-
-    if (!fs.existsSync(path.join(backend.destDir, backend.exeName)) || !fs.existsSync(path.join(backend.destDir, backend.requiredDll))) {
-      throw new Error(`Backend install did not create ${backend.exeName} and ${backend.requiredDll}.`);
-    }
+    fs.rmSync(extracted, { recursive: true, force: true });
+    const version = IMAGE_ENGINE_RELEASE + (backend.id === "cuda" ? "-cuda12.8.1" : "");
+    activateImageEngine(backend.id, staging, version);
     cachedBackendOptions = null;
   } finally {
-    try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+    fs.rmSync(staging, { recursive: true, force: true });
   }
 }
 
@@ -4867,6 +4864,7 @@ function startImageBackendDownload(backendId, redirectCount = 0, redirectUrl = "
   const url = redirectUrl || (isRuntimeStage ? backend.runtimeUrl : backend.url);
   const filename = isRuntimeStage ? `${backend.id}-runtime.zip` : `${backend.id}-backend.zip`;
   const destPath = path.join(TOOLS, filename);
+  const mainArchive = path.join(TOOLS, `${backend.id}-backend.zip`);
   const tempPath = `${destPath}.part`;
   if (redirectCount === 0) {
     try { fs.unlinkSync(tempPath); } catch (_) {}
@@ -4896,6 +4894,8 @@ function startImageBackendDownload(backendId, redirectCount = 0, redirectUrl = "
     else console.error("  [backend-download] Failed:", message);
     try { fileStream.close(); } catch (_) {}
     try { fs.unlinkSync(tempPath); } catch (_) {}
+    try { fs.unlinkSync(destPath); } catch (_) {}
+    if (isRuntimeStage) { try { fs.unlinkSync(mainArchive); } catch (_) {} }
     activeDownload = null;
   };
 
@@ -4967,18 +4967,19 @@ function startImageBackendDownload(backendId, redirectCount = 0, redirectUrl = "
       fileStream.end(() => {
         try {
           replaceFileWithRetry(tempPath, destPath);
-          downloadState.speed = "Installing";
-          downloadState.progress = 95;
-          installImageBackendArchive(destPath, backend, isRuntimeStage);
-          try { fs.unlinkSync(destPath); } catch (_) {}
-          downloadFinalized = true;
           if (!isRuntimeStage && backend.runtimeUrl) {
             activeDownload = null;
-            console.log(`  [backend-download] Installed ${backend.label} backend, fetching runtime libraries`);
+            console.log(`  [backend-download] Downloaded ${backend.label} backend, fetching runtime libraries`);
             startImageBackendDownload(backend.id, 0, "", "runtime");
+            downloadFinalized = true;
             return;
           }
-          fs.writeFileSync(path.join(backend.destDir, ".backend-version"), `${IMAGE_ENGINE_RELEASE}${backend.id === "cuda" ? "-cuda12.8.1" : ""}\n`);
+          downloadState.speed = "Verifying image engine";
+          downloadState.progress = 95;
+          const archives = isRuntimeStage ? [mainArchive, destPath] : [destPath];
+          installImageBackendArchives(backend, archives);
+          for (const file of archives) { try { fs.unlinkSync(file); } catch (_) {} }
+          downloadFinalized = true;
           downloadState.active = false;
           downloadState.progress = 100;
           downloadState.downloadedBytes = downloadedBytes;
@@ -5443,7 +5444,7 @@ function getModelLoadIssue(modelPath) {
       if (knownDiffusionOnlyGguf) {
         return `${filename} is not supported as a one-click model in this app. This SDXL GGUF is a diffusion-only component and needs matching VAE/text encoder files instead of being loaded with --model. Use one of the recommended Safetensors SDXL/SD 1.5 checkpoints, or import a complete single-file GGUF checkpoint.`;
       }
-      return `${filename} looks like a multi-file diffusion GGUF. This app currently loads single-file SD 1.5/SDXL checkpoints directly. Models like Z-Image, Qwen, Flux, HiDream, Hunyuan, and Wan usually need extra files such as VAE/text encoders and must be launched with --diffusion-model instead of --model.`;
+      return `${filename} looks like an unsupported multi-file diffusion GGUF. Use a complete SD 1.5 or SDXL checkpoint, or download the Qwen Image 2.1 bundle from Models > Library.`;
     }
   }
 
@@ -5537,6 +5538,7 @@ function getModelInfo(filename) {
   return {
     filename: safeFilename,
     sizeBytes: stats.size,
+    componentBytes: componentBytes(fullPath, MODELS),
     size: formatBytes(stats.size),
     detectedKind: detectedKindFor(fullPath, link),
     ...link,
@@ -6998,7 +7000,7 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
         files = files.filter(model => model.filename !== downloadState.filename);
       }
       let components = [];
-      try { components = readdirVisible(componentsDir(MODELS)).filter((file) => !file.endsWith(".part")); } catch (_) {}
+      try { components = readdirVisible(componentsDir(MODELS)).filter(file => !file.endsWith(".part") && componentSize(MODELS, file)); } catch (_) {}
       return json(res, 200, { models: files, components });
     } catch (_) { return json(res, 200, { models: [], components: [] }); }
   }
@@ -7048,6 +7050,14 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
           ok: false,
           error: "Image generation is in progress. Wait for it to finish or cancel it before changing backend settings.",
         });
+      }
+      // Reject incomplete bundles or an incompatible engine before stopping a running server.
+      if (findMultiFileModel(targetModel)) {
+        const type = resolveBackendType(requestedSettings.useGpu, requestedSettings.backendType, targetModel);
+        const binary = selectBackendPath(requestedSettings.useGpu, type, targetModel);
+        const issue = getModelLoadIssue(targetModel) ||
+          (binary ? getEngineVersionIssue(targetModel, binary, type) : "No compatible image engine is installed.");
+        if (issue) return json(res, 400, { ok: false, error: issue });
       }
       if (backendReady && backendProc && appleNpuRuntimeMatches(currentSettings, requestedSettings)) {
         currentSettings = requestedSettings;

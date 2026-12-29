@@ -62,6 +62,7 @@ export function normalizeModel(model) {
     filename: model?.filename || model?.name || "",
     name: model?.name || model?.filename || "",
     sizeBytes: Number(model?.sizeBytes || 0),
+    componentBytes: Number(model?.componentBytes || 0),
     size: model?.size || (model?.sizeBytes ? formatBytes(model.sizeBytes) : "Unknown"),
     format: model?.format || "Local Weights File",
     backendType: model?.backendType || "",

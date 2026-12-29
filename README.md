@@ -300,6 +300,8 @@ Use **Models → Image** for image checkpoints. SD 1.5 is a good starting point 
 
 **Qwen Image 2.1** supports generation and photo editing on Windows x64 and Linux x86-64 (CPU, Vulkan or CUDA) and on Apple Silicon with macOS 26+. Choose Vulkan for AMD on Linux. The library downloads five files (about 11.6 GB) and keeps the four companion files in `app/models/components/`. The [Omni v0.2 weights](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized) are for non-commercial use under the Qwen Research License.
 
+The memory warning compares the combined weight files with the free memory on the selected GPU. It is an estimate. The engine can keep some weights in system RAM. If generation is slow or runs out of memory, try a smaller resolution. To repair an incomplete download, choose the same library entry again. ULS skips components already on disk.
+
 Other image models need a complete checkpoint. Multi-component workflows such as Flux, HiDream, Hunyuan, Wan, other Qwen Image versions and Z-Image are unsupported. LoRAs, ControlNet, VAEs, text encoders and diffusion-only weights cannot be loaded as standalone checkpoints.
 
 <details>
@@ -340,6 +342,20 @@ Stop the studio before updating. For a Git checkout, run `git pull --ff-only` fr
 | --- | --- |
 | Windows (PowerShell) | `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup\setup.ps1` |
 | Linux or macOS | `bash scripts/setup/setup.sh` |
+
+### Image engine updates and rollback
+
+The launcher checks installed CPU, Vulkan and CUDA engines on Windows, CPU and Vulkan on Linux, and Metal on macOS 26+. Run Linux setup to update CUDA. Each update starts the candidate server with diagnostic flags and checks the selected backend before switching folders. The previous version stays in a sibling folder ending in `.previous`. Set `ULS_SKIP_IMAGE_UPDATE=1` before starting ULS to skip automatic image engine updates.
+
+To restore an engine, close ULS and run the command from the project folder. Substitute `cpu`, `vulkan` or `cuda` as needed on Windows or Linux.
+
+| Platform | Restore the previous image engine |
+| --- | --- |
+| Windows (PowerShell) | `./app/tools/node-win/node.exe scripts/server/image-engine.cjs rollback cuda` |
+| Linux | `./app/tools/node-linux/bin/node scripts/server/image-engine.cjs rollback vulkan` |
+| macOS | `./app/tools/node-mac/bin/node scripts/server/image-engine.cjs rollback metal` |
+
+Rollback pauses automatic updates for that engine. Run setup again to update it manually. Older engines can still load compatible SD checkpoints. Qwen Image 2.1 requires the new release.
 
 ### Local files
 

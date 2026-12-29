@@ -46,7 +46,8 @@ import {
   isLocalServerMode,
   listImageComponents
 } from "../services/api";
-import { QWEN_SPEED_LORA } from "../utils/qwenImage.js";
+import { QWEN_SPEED_LORA, imageLaunchSettings } from "../utils/qwenImage.js";
+import { imageDevice, imageMemoryWarning, offloadMessage } from "../utils/imageMemory.js";
 
 const kindLabel = (kind) => ({ image: "Image", text: "Text", speech: "Speech", tts: "Voice" }[kind] || "Other");
 
@@ -166,6 +167,7 @@ const MODEL_LIBRARY = [
           { filename: "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf", url: "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf" },
           { filename: "Qwen3VL-8B-Instruct-Q4_K_M.gguf", url: "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3VL-8B-Instruct-Q4_K_M.gguf" },
         ],
+        fitLabel: "Supports RAM offload",
         recommendedTiers: ["Mid", "High"],
       },
     ],
@@ -416,13 +418,6 @@ const COREML_MODEL_LIBRARY = [
     ],
   },
 ];
-
-function imageDevice(data, backendType, options) {
-  const type = !backendType || backendType === "auto" ? options?.defaultBackendType : backendType;
-  if (type === "cuda") return data.gpus?.find(g => g.cuda_index === 0);
-  const index = type === "vulkan" ? options?.vulkanDeviceIndex ?? 0 : 0;
-  return data.gpus?.find(g => g.index === index);
-}
 
 const getHardwareTier = (specs, type, backendType, options) => {
   if (!specs) return "Low";
@@ -1036,33 +1031,10 @@ function ModelManager({
       return;
     }
 
-    const totalSizeBytes = Number(modelInfo.sizeBytes) || 0;
-    if (totalSizeBytes <= 0) {
-      await performLoadModel(modelId);
+    const warning = imageMemoryWarning(modelInfo, telemetry, constraints, backendOptions);
+    if (warning) {
+      setVramWarning(warning);
       return;
-    }
-
-    // The image server targets one device (cuda0 for CUDA). The aggregate
-    // used by the sidebar cannot be used to approve an image checkpoint.
-    const device = imageDevice(telemetry, constraints.backendType, backendOptions);
-    const freeVramGb = telemetry.gpus?.length ? device?.vram_free_gb
-      : telemetry.vram_free_gb ?? (telemetry.vram_total_gb - telemetry.vram_used_gb);
-    const modelSizeGb = totalSizeBytes / (1024 ** 3);
-    const hasNvidiaGpu = Boolean(telemetry.gpu_name && telemetry.gpu_name.toLowerCase().includes("nvidia"));
-    
-    const isCpuOnlyBackend = constraints.backendType === "cpu" || constraints.useGpu === false;
-
-    if (hasNvidiaGpu && !isCpuOnlyBackend && modelInfo.backendType !== "openvino-npu" && modelInfo.format !== "CoreML") {
-      const safetyMarginGb = 0.8;
-      if (Number.isFinite(freeVramGb) && modelSizeGb + safetyMarginGb > freeVramGb) {
-        setVramWarning({
-          modelId,
-          modelSizeGb,
-          freeVramGb,
-          totalVramGb: device?.vram_total_gb ?? telemetry.vram_total_gb,
-        });
-        return;
-      }
     }
     await performLoadModel(modelId);
   };
@@ -1201,7 +1173,7 @@ function ModelManager({
     try {
       const modelInfo = getLocalModelInfo(modelId);
       const isCoreMLModel = modelInfo?.format === "CoreML" || modelInfo?.backendType === "apple-npu";
-      const activeConstraints = forcedConstraints || constraints;
+      const activeConstraints = imageLaunchSettings(modelId, activeModel, forcedConstraints || constraints);
       const loadConstraints = isCoreMLModel
         ? {
             ...activeConstraints,
@@ -1611,8 +1583,8 @@ function ModelManager({
   const defaultFitLabel = isMac ? "Fits your Mac" : "Fits your PC";
 
   const typeNoun = activeModelType === "tts" ? "voice" : activeModelType;
-  const importAccept = activeModelType === "image" ? ".safetensors,.ckpt" : activeModelType === "text" ? ".gguf" : activeModelType === "speech" ? ".bin" : ".json";
-  const fileTypesLabel = activeModelType === "image" ? ".safetensors or .ckpt" : activeModelType === "text" ? ".gguf" : activeModelType === "speech" ? ".bin" : ".json";
+  const importAccept = activeModelType === "image" ? ".safetensors,.ckpt,.gguf" : activeModelType === "text" ? ".gguf" : activeModelType === "speech" ? ".bin" : ".json";
+  const fileTypesLabel = activeModelType === "image" ? ".safetensors, .ckpt or .gguf" : activeModelType === "text" ? ".gguf" : activeModelType === "speech" ? ".bin" : ".json";
   const canLinkInPlace = activeModelType !== "tts";
   const isMacClient = typeof navigator !== "undefined" && /mac/i.test(navigator.userAgent || navigator.platform || "");
   const ADD_METHODS = [
@@ -2045,6 +2017,7 @@ function ModelManager({
                 const info = describeModelFile(filename, model.name);
                 const meta = [
                   model.missing ? "Incomplete" : sizeLabel,
+                  model.componentBytes > 0 && `+ ${formatBytes(model.componentBytes)} components`,
                   model.partCount > 1 && `${model.partCount} parts`,
                   activeModelType === "text" && model.profileMode === "custom" && "Custom profile",
                   activeModelType === "text" && model.profileMode === "auto" && "Automatic profile",
@@ -2389,14 +2362,20 @@ function ModelManager({
           <div className="models-dialog" role="dialog" aria-modal="true" aria-labelledby="models-vram-title">
             <h3 id="models-vram-title" className="models-dialog-title">
               <AlertTriangle size={18} aria-hidden="true" />
-              <span>Not enough GPU memory</span>
+              <span>{vramWarning.multiFile ? "This model may also use system RAM" : "Not enough GPU memory"}</span>
             </h3>
-            <p className="models-dialog-body">
-              <strong>{vramWarning.modelId}</strong> needs about <strong>{vramWarning.modelSizeGb.toFixed(1)} GB</strong>, but only <strong>{vramWarning.freeVramGb.toFixed(1)} GB</strong> of GPU memory is free ({vramWarning.totalVramGb.toFixed(1)} GB total).
-            </p>
-            <p className="models-dialog-body">
-              Loading it on the GPU may fail, stop the backend, or make generation very slow. Load it on the CPU instead, or close other GPU apps first.
-            </p>
+            {vramWarning.multiFile ? (
+              <p className="models-dialog-body">{offloadMessage(vramWarning)}</p>
+            ) : (
+              <>
+                <p className="models-dialog-body">
+                  <strong>{vramWarning.modelId}</strong> needs about <strong>{vramWarning.modelSizeGb.toFixed(1)} GB</strong>, but only <strong>{vramWarning.freeVramGb.toFixed(1)} GB</strong> of GPU memory is free ({vramWarning.totalVramGb.toFixed(1)} GB total).
+                </p>
+                <p className="models-dialog-body">
+                  Loading it on the GPU may fail, stop the backend, or make generation very slow. Load it on the CPU instead, or close other GPU apps first.
+                </p>
+              </>
+            )}
             <div className="models-dialog-actions">
               <button type="button" className="btn" onClick={() => setVramWarning(null)}>
                 Cancel

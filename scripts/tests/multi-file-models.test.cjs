@@ -4,7 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { pathToFileURL } = require("node:url");
-const { findMultiFileModel, buildModelArgs, describeMissingComponents, componentsDir } = require("../server/multi-file-models.cjs");
+const { findMultiFileModel, buildModelArgs, describeMissingComponents, componentsDir, componentBytes } = require("../server/multi-file-models.cjs");
 
 const root = path.resolve(__dirname, "..", "..");
 const MODEL = "qwen-image-2.1-omni-v0.2-Q4_K_M.gguf";
@@ -13,7 +13,7 @@ function withModels(files, run) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pls-models-"));
   try {
     fs.mkdirSync(componentsDir(dir));
-    files.forEach((file) => fs.writeFileSync(path.join(componentsDir(dir), file), ""));
+    files.forEach((file) => fs.writeFileSync(path.join(componentsDir(dir), file), "test weights"));
     run(dir);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -22,7 +22,7 @@ function withModels(files, run) {
 
 test("only Qwen Image 2.1 is treated as a multi-file model", () => {
   assert.ok(findMultiFileModel(MODEL));
-  for (const other of ["qwen-image-Q8_0.gguf", "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf", "CyberRealistic_V8_FP16.safetensors", "flux1-dev.gguf"]) {
+  for (const other of ["qwen-image-Q8_0.gguf", "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf", "CyberRealistic_V8_FP16.safetensors", "flux1-dev.gguf", "qwen_image_2.1_vae_bf16.safetensors", "qwen-image-2.10.gguf"]) {
     assert.equal(findMultiFileModel(other), null, other);
   }
 });
@@ -40,6 +40,56 @@ test("Qwen launches with its companion files", () => {
     assert.ok(!args.includes("--model") && !args.includes("--llm_vision"));
     assert.equal(describeMissingComponents(model, dir), null);
   });
+});
+
+test("Qwen counts its four companions exactly once without charging SD models or partial downloads", async () => {
+  const { QWEN_SPEED_LORA } = await import("../../app/frontend/src/utils/qwenImage.js");
+  const files = findMultiFileModel(MODEL).components.map(item => item.filename);
+  assert.equal(files.length, 4);
+  assert.ok(files.includes(QWEN_SPEED_LORA));
+  withModels([...files, "unrelated.gguf", "other.part"], dir => {
+    const bytes = Buffer.byteLength("test weights");
+    assert.equal(componentBytes(MODEL, dir), 4 * bytes);
+    assert.equal(componentBytes("sdxl.safetensors", dir), 0);
+    const args = buildModelArgs(MODEL, dir);
+    assert.ok(args.includes("--llm_vision"));
+    assert.ok(!args.includes(undefined));
+    assert.ok(!args.some(arg => arg.endsWith(QWEN_SPEED_LORA)));
+    fs.truncateSync(path.join(componentsDir(dir), files[0]));
+    assert.equal(componentBytes(MODEL, dir), 3 * bytes);
+    assert.match(describeMissingComponents(MODEL, dir), /text encoder/);
+  });
+});
+
+test("an 8 GiB GPU gets an offload warning for the entire Qwen bundle, even with a second idle GPU", async () => {
+  const { imageMemoryWarning } = await import("../../app/frontend/src/utils/imageMemory.js");
+  const { normalizeModel } = await import("../../app/frontend/src/services/api.js");
+  const GiB = 1024 ** 3;
+  const model = normalizeModel({ filename: MODEL, sizeBytes: 4 * GiB, componentBytes: 7 * GiB });
+  const telemetry = { gpu_name: "NVIDIA GTX 1080", vram_free_gb: 23, gpus: [
+    { index: 0, cuda_index: 0, vram_total_gb: 8, vram_free_gb: 7 },
+    { index: 1, cuda_index: 1, vram_total_gb: 16, vram_free_gb: 16 },
+  ] };
+  const gpu = { backendType: "cuda", useGpu: true };
+  const warning = imageMemoryWarning(model, telemetry, gpu);
+  assert.equal(warning.modelSizeGb, 11);
+  assert.equal(warning.freeVramGb, 7);
+  assert.equal(warning.multiFile, true);
+  assert.equal(imageMemoryWarning(model, telemetry, { backendType: "cpu" }), null);
+  assert.equal(imageMemoryWarning(model, telemetry, { backendType: "vulkan" }, { vulkanDeviceIndex: 1 }), null);
+  assert.equal(imageMemoryWarning({ sizeBytes: 4 * GiB }, telemetry, gpu), null);
+  assert.equal(imageMemoryWarning({ sizeBytes: 7 * GiB }, telemetry, gpu).multiFile, false);
+});
+
+test("Qwen defaults apply on the first load, preserve user changes and do not leak the sampler to SD", async () => {
+  const { imageLaunchSettings, QWEN_DEFAULTS, isQwenImage21 } = await import("../../app/frontend/src/utils/qwenImage.js");
+  const original = { sampler: "euler_a", backendType: "cuda", steps: 21 };
+  const qwen = imageLaunchSettings(MODEL, "sdxl.safetensors", original);
+  assert.deepEqual(qwen, { ...original, ...QWEN_DEFAULTS });
+  assert.equal(imageLaunchSettings(MODEL, MODEL, { ...qwen, steps: 35 }).steps, 35);
+  assert.equal(imageLaunchSettings("sdxl.safetensors", MODEL, qwen).sampler, "euler_a");
+  assert.equal(imageLaunchSettings("other.ckpt", "sd15.ckpt", original), original);
+  assert.equal(isQwenImage21("qwen_image_2.1_vae_bf16.safetensors"), false);
 });
 
 test("edited photos keep their shape", async () => {
@@ -73,12 +123,21 @@ test("Qwen requests use the speed LoRA and send photos as references", async () 
     const base = { width: 1216, height: 684, steps: 8, cfgScale: 1, seed: 1, sampler: "euler" };
     await generateImage("make it night", "", base, MODEL, "data:image/png;base64,QUJD");
     await generateImage("a cat", "", { ...base, cfgScale: 5, steps: 35 }, MODEL, null);
+    await generateImage("a cat", "", base, "sd15.safetensors", "data:image/png;base64,QUJD");
+    await generateImage("a cat", "", base, "sdxl.safetensors", null);
     assert.ok(calls[0].url.endsWith("/sdapi/v1/txt2img"));
     assert.deepEqual(calls[0].body.extra_images, ["QUJD"]);
     assert.equal(calls[0].body.lora.length, 1);
     assert.equal(calls[0].body.height % 32, 0);
     assert.equal(calls[1].body.lora, undefined);
     assert.equal(calls[1].body.extra_images, undefined);
+    assert.ok(calls[2].url.endsWith("/sdapi/v1/img2img"));
+    assert.ok(calls[3].url.endsWith("/sdapi/v1/txt2img"));
+    for (const { body } of calls.slice(2)) {
+      assert.equal(body.lora, undefined);
+      assert.equal(body.extra_images, undefined);
+      assert.equal(body.height, 684);
+    }
   } finally {
     global.fetch = originalFetch;
     global.window = originalWindow;

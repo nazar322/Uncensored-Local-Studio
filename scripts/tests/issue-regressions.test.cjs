@@ -174,7 +174,8 @@ test("Linux setup detects required libraries and rejects mixed ROCm Vulkan files
   assert.match(setup, /libgomp\.so\.1/);
   assert.match(setup, /libvulkan\.so\.1/);
   assert.match(setup, /hipblas\|rocblas\|amdhip/);
-  assert.match(setup, /rm -rf "\$dir"\n  mv "\$staging" "\$dir"/);
+  assert.match(setup, /"\$ENGINE_INSTALLER" install "\$id" "\$staging"/);
+  assert.doesNotMatch(setup, /rm -rf "\$dir"/);
 });
 
 test("Windows launcher remains ASCII-safe for cmd.exe", () => {

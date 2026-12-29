@@ -28,6 +28,12 @@ test("hardware, telemetry and preview reuse one NVIDIA sample and respect the CU
   ];
   const calls = [];
   const probes = new Map();
+  const cudaDir = path.join(root, "app/backend", process.platform === "win32" ? "win" : "linux", "cuda");
+  const imageServer = path.join(cudaDir, process.platform === "win32" ? "sd-cuda.exe" : "sd-server-cuda");
+  fs.mkdirSync(cudaDir, { recursive: true });
+  fs.writeFileSync(imageServer, "fixture");
+  fs.writeFileSync(path.join(cudaDir, ".backend-version"), "master-1352-400a530");
+  const imageProbes = [];
   t.mock.method(child, "execSync", () => "");
   t.mock.method(child, "spawnSync", (binary, args, options) => {
     if (/nvidia-smi/i.test(binary)) {
@@ -35,6 +41,12 @@ test("hardware, telemetry and preview reuse one NVIDIA sample and respect the CU
       return { status: 0, stdout: rows.join("\n") };
     }
     if (binary === __filename) probes.set(args[0], options.env);
+    if (binary === imageServer) {
+      imageProbes.push(args);
+      return args[0] === "--list-devices"
+        ? { status: 0, stdout: "CUDA0\tNVIDIA A16\nCPU\tIntel" }
+        : { status: 1, stderr: "Startup model validation failed: cannot read model family" };
+    }
     if (args[0] === "--list-devices") return { status: 0,
       stdout: "CUDA0: NVIDIA A16 (16384 MiB, 8064 MiB free)\nVulkan0: NVIDIA A16 (16384 MiB, 8064 MiB free)" };
     return { status: 0, stdout: "--load-mode --lazy-mode --fit --fit-target" };
@@ -72,6 +84,25 @@ test("hardware, telemetry and preview reuse one NVIDIA sample and respect the CU
   assert.equal(telemetry.vram_free_gb, 22.75);
   assert.deepEqual(telemetry.gpus, specs.gpus);
   assert.deepEqual(telemetry.gpus.map(g => g.cuda_index), [null, 0]);
+
+  await t.test("updated image engine uses device enumeration and lists companion sizes separately", async () => {
+    const options = await request("backend-options");
+    assert.equal(options.cudaAvailable, true);
+    assert.deepEqual(imageProbes, [["--list-devices"]]);
+    const folder = path.join(root, "app/models");
+    const parts = path.join(folder, "components");
+    fs.mkdirSync(parts, { recursive: true });
+    fs.writeFileSync(path.join(folder, "qwen-image-2.1-omni.gguf"), "weights");
+    fs.writeFileSync(path.join(parts, "Qwen3VL-8B-Instruct-Q4_K_M.gguf"), "encoder");
+    fs.writeFileSync(path.join(parts, "qwen_image_2.1_vae_bf16.safetensors"), "vae");
+    fs.writeFileSync(path.join(parts, "empty.gguf"), "");
+    fs.writeFileSync(path.join(parts, "unfinished.gguf.part"), "partial");
+    const list = await request("models");
+    assert.equal(list.components.length, 2);
+    assert.equal(list.models.length, 1);
+    assert.equal(list.models[0].sizeBytes, 7);
+    assert.equal(list.models[0].componentBytes, 10);
+  });
 
   const header = Buffer.alloc(24);
   header.write("GGUF");

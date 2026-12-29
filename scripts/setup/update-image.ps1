@@ -3,6 +3,7 @@
 # failures only warn and the installed engine keeps working.
 
 $ErrorActionPreference = "Stop"
+if ($env:ULS_SKIP_IMAGE_UPDATE -eq "1") { exit 0 }
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rootDir = Split-Path -Parent (Split-Path -Parent $scriptDir)
 $engineRoot = Join-Path $rootDir "app\backend\win"
@@ -16,9 +17,10 @@ try {
     $stale = $null
     foreach ($id in @("cpu", "vulkan", "cuda")) {
         $dir = Join-Path $engineRoot $id
+        if (Test-Path (Join-Path $dir ".keep-version")) { continue }
         if (-not (Test-Path (Join-Path $dir "sd-$id.exe"))) { continue }
         $stamp = Join-Path $dir ".backend-version"
-        $installed = if (Test-Path $stamp) { (Get-Content $stamp -Raw).Trim() } else { "" }
+        $installed = if (Test-Path $stamp) { ([string](Get-Content $stamp -Raw)).Trim() } else { "" }
         if (-not $installed.StartsWith($required)) {
             $stale = "$id ($(if ($installed) { $installed } else { 'unknown' }))"
             break
@@ -32,7 +34,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "The update did not finish." }
     Write-Host "  Image engine is up to date."
 } catch {
-    Write-Host "  [WARN] Could not update the image engine (offline?). Continuing with the installed version." -ForegroundColor Yellow
+    Write-Host "  [WARN] Some image engines could not be updated. Continuing with the installed versions." -ForegroundColor Yellow
     Write-Host "         $($_.Exception.Message)" -ForegroundColor DarkYellow
 }
 exit 0

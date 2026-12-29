@@ -23,6 +23,7 @@ fi
 NODE_DIR="$APP_DIR/tools/node-mac"
 NODE_BIN="$NODE_DIR/bin/node"
 BACKEND_PATH="$APP_DIR/backend/mac/sd"
+if [[ -x "$APP_DIR/backend/mac/metal/sd" ]]; then BACKEND_PATH="$APP_DIR/backend/mac/metal/sd"; fi
 if [[ "$ARCH" == "arm64" ]]; then
   LLM_BACKEND_PATH="$APP_DIR/llm-backend/mac/arm64/llama-server"
 else
@@ -158,10 +159,6 @@ fi
 if [[ ! -x "$BACKEND_PATH" ]]; then
   SETUP_REASON="No macOS Metal backend binary is installed."
 fi
-# Same release as SD_MAC_RELEASE in scripts/setup/setup.sh (needed for Qwen Image 2.1)
-if [[ -x "$BACKEND_PATH" && "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 && "$(cat "$APP_DIR/backend/mac/version.txt" 2>/dev/null)" != "master-1352-400a530" ]]; then
-  SETUP_REASON="The image engine has an update."
-fi
 if [[ ! -x "$LLM_BACKEND_PATH" ]]; then
   SETUP_REASON="No macOS llama.cpp text backend is installed."
 fi
@@ -209,6 +206,7 @@ fi
 # Existing installs never re-run setup, so update the text backend when it is older
 # than the release setup-llama.sh installs (backend fixes, new model support).
 bash "$SCRIPT_DIR/scripts/setup/update-llama.sh"
+bash "$SCRIPT_DIR/scripts/setup/update-image.sh"
 
 # ── Launch ─────────────────────────────────────────────────────────────────
 clear 2>/dev/null || true

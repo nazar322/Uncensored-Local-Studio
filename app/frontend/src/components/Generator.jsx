@@ -42,7 +42,8 @@ import {
   modelDisplayName,
   normalizeModel
 } from "../services/api";
-import { isQwenImage21 } from "../utils/qwenImage.js";
+import { imageLaunchSettings, isQwenImage21 } from "../utils/qwenImage.js";
+import { imageMemoryWarning, offloadMessage } from "../utils/imageMemory.js";
 import "../styles/images.css";
 
 // Common sizes: the standard set suits SD 1.5 models, the large set suits SDXL / Flux.
@@ -96,6 +97,8 @@ const readHistoryWidth = () => {
 
 function Generator({
   homeSignal,
+  telemetry,
+  backendOptions,
   prompt,
   setPrompt,
   negativePrompt,
@@ -269,8 +272,8 @@ function Generator({
     if (needsRestart) {
       try {
         console.log("Settings out of sync, restarting backend...");
-        await startServer(targetModel, constraints);
-                let isReady = false;
+        await startServer(targetModel, imageLaunchSettings(targetModel, activeModel, constraints));
+        let isReady = false;
         let crashError = null;
         const maxStartupPolls = (constraints.backendType === "openvino-npu" || constraints.backendType === "apple-npu") ? 1200 : 240;
         for (let i = 0; i < maxStartupPolls; i++) {
@@ -724,6 +727,12 @@ function Generator({
       return;
     }
     if (model.filename === activeModel && backendReady) return;
+    const warning = imageMemoryWarning(model, telemetry, constraints, backendOptions);
+    if (warning?.multiFile && !(await showConfirm({
+      title: "This model may also use system RAM",
+      message: offloadMessage(warning),
+      confirmLabel: "Continue",
+    }))) return;
     // Only one large model runs at a time. If another model holds it (a different image
     // model, or a chat model), ask first; on yes, unload it and load the picked one now.
     const imageStatus = await getBackendStatus().catch(() => null);
