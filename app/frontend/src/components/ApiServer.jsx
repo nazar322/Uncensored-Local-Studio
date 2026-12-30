@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, Box, Check, ChevronDown, Copy, KeyRound, Play, Plus, Square } from "lucide-react";
+import { ArrowUpRight, Box, ChevronDown, KeyRound, Play, Plus, Square } from "lucide-react";
 import { apiServerRequest, startLlm } from "../services/api";
 import ApiMonitor, { LoggingSettings } from "./ApiMonitor";
+import CopyButton from "./CopyButton";
 import ModelProperties from "./ModelProperties";
 import "../styles/api-server.css";
 
@@ -11,31 +12,6 @@ const endpoints = [
   ["POST", "/completions"],
   ["GET", "/models"],
 ];
-
-function CopyButton({ value, label, showText = false }) {
-  const [feedback, setFeedback] = useState("");
-  useEffect(() => {
-    if (!feedback) return;
-    const timeout = setTimeout(() => setFeedback(""), 2000);
-    return () => clearTimeout(timeout);
-  }, [feedback]);
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setFeedback("Copied");
-    } catch {
-      setFeedback("Copy failed");
-    }
-  };
-  return (
-    <button type="button" className={showText || feedback ? "btn" : "icon-btn"} disabled={!value}
-      onClick={copy} title={label} aria-label={feedback || label} aria-live="polite">
-      {feedback === "Copied" ? <Check size={16} /> : <Copy size={16} />}
-      {feedback || (showText && "Copy")}
-    </button>
-  );
-}
 
 export default function ApiServer({ openTextModels, showConfirm, textSettings, telemetry }) {
   const [status, setStatus] = useState(null);

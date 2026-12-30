@@ -15,6 +15,7 @@ import { exportChatToPdf, getChatPdfTitle } from "../utils/exportChatToPdf";
 import { completionStats, createChatGeneration, generationForChat, LONG_MESSAGE_CHARS } from "../utils/chatGeneration";
 import { responseLimit } from "../utils/responseTokens";
 import { tokenCount } from "../utils/contextSize";
+import CopyButton from "./CopyButton";
 import katex from "katex";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import "katex/dist/katex.min.css";
@@ -1198,14 +1199,17 @@ export function MarkdownRenderer({ content }) {
           return <MathFormula key={index} tex={part.slice(2, -2).trim()} display />;
         }
         if (part.startsWith("```") && part.endsWith("```")) {
-          const match = part.match(/```(\w*)\n([\s\S]*?)```/);
-          const lang = match ? match[1] : "";
-          const code = match ? match[2] : part.slice(3, -3);
+          const match = part.match(/^```([^\r\n]*)\r?\n([\s\S]*)```$/);
+          const lang = match ? match[1].trim() : "";
+          const code = (match ? match[2] : part.slice(3, -3)).replace(/\r?\n$/, "");
           return (
-            <pre key={index} className="markdown-code-block">
-              {lang && <div className="markdown-code-lang">{lang}</div>}
-              <code>{code.trim()}</code>
-            </pre>
+            <div key={index} className="markdown-code-block">
+              <div className="markdown-code-header">
+                {lang && <span>{lang}</span>}
+                <CopyButton value={code} label="Copy code" showText />
+              </div>
+              <pre><code>{code}</code></pre>
+            </div>
           );
         } else {
           const rawLines = part.split(/\r?\n/);

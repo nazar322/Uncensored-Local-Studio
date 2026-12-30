@@ -729,6 +729,10 @@ body {
   overflow: visible !important;
 }
 
+.chat-pdf-export-surface .markdown-code-header .btn {
+  display: none;
+}
+
 /* Thread */
 .chat-thread-bar {
   display: flex;
@@ -3848,24 +3852,37 @@ html[data-theme^="dark"] .settings-subsection:hover {
 }
 
 .markdown-code-block {
-  padding: 12px 14px;
+  padding: 10px 14px 12px;
   border: 1px solid var(--border-color);
   border-radius: 12px;
   background: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface);
+}
+
+.markdown-code-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 0.75rem;
+  color: var(--md-sys-color-outline);
+  user-select: none;
+}
+
+.markdown-code-header .btn {
+  margin-left: auto;
+  height: 28px;
+  padding: 0 10px;
+  font-size: inherit;
+}
+
+.markdown-code-block pre {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.86rem;
   line-height: 1.55;
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-word;
-}
-
-.markdown-code-lang {
-  margin-bottom: 6px;
-  font-family: var(--font-sans);
-  font-size: 0.75rem;
-  color: var(--md-sys-color-outline);
 }
 
 .chat-table-wrap {
